@@ -928,6 +928,29 @@ final class ColabAPIClient {
         return try JSONDecoder().decode(BackendKitResult.self, from: data)
     }
 
+    func prepareDesignSystem(subdir: String, platform: String, accent: String,
+                             appearance: String, language: String) async throws -> DesignSystemResult {
+        struct Payload: Encodable {
+            let subdir, platform, accent_color, appearance, language: String
+        }
+        let body = try JSONEncoder().encode(Payload(subdir: subdir, platform: platform, accent_color: accent,
+                                                     appearance: appearance, language: language))
+        let request = try makeRequest(path: "/api/app/design-system", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: request)
+        try validateHTTPResponse(response, data: data)
+        let result = try JSONDecoder().decode(DesignSystemResult.self, from: data)
+        var expected: Set<String> = ["README.md", "tokens.json"]
+        if platform == "both" || platform == "ios_ipa" { expected.insert("ios/DesignSystem.swift") }
+        if platform == "both" || platform == "android_apk" { expected.insert("android/DesignSystem.kt") }
+        if platform == "flutter" { expected.insert("flutter/design_system.dart") }
+        guard result.status == "draft", result.platform == platform,
+              result.output_dir.range(of: "^design-kits/[a-f0-9]{32}$", options: .regularExpression) != nil,
+              Set(result.files) == expected, result.files.count == expected.count,
+              result.tokens.brand == accent.uppercased(), result.tokens.appearance == appearance,
+              result.tokens.language == language else { throw URLError(.cannotParseResponse) }
+        return result
+    }
+
     func verifyAppProject(subdir: String? = nil) async throws -> AppVerifyResponse {
         struct Payload: Encodable { let subdir: String? }
         let body = try JSONEncoder().encode(Payload(subdir: subdir))

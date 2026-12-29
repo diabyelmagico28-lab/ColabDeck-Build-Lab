@@ -1074,6 +1074,14 @@ class BackendKitRequest(BaseModel):
     openapi_json: Optional[str] = Field(default=None, max_length=500_000)
 
 
+class DesignSystemRequest(BaseModel):
+    subdir: str = Field(min_length=1, max_length=200)
+    platform: Literal["ios_ipa", "android_apk", "flutter", "both"]
+    accent_color: str = Field(default="#06B6D4", pattern=r"^#[0-9A-Fa-f]{6}$")
+    appearance: Literal["system", "light", "dark"] = "system"
+    language: Literal["ar", "en"] = "ar"
+
+
 class AppVerifyRequest(BaseModel):
     subdir: Optional[str] = None
 
@@ -10186,6 +10194,279 @@ def backend_kit_endpoint(req: BackendKitRequest) -> Dict[str, Any]:
             target.write_text(content, encoding="utf-8")
         return {"status": "draft", "output_dir": output, "files": sorted(files),
                 "provider": req.provider, "platform": req.platform}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _design_contrast(first: str, second: str) -> float:
+    # WCAG sRGB relative luminance.
+    def luminance(color):
+        values = [int(color[i:i+2], 16) / 255 for i in (1, 3, 5)]
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in values]
+        return sum(v * weight for v, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+    a, b = sorted((luminance(first), luminance(second)))
+    return (b + 0.05) / (a + 0.05)
+
+
+def _design_tokens(brand: str) -> Dict[str, Any]:
+    brand = brand.upper()
+    if not re.fullmatch(r"#[0-9A-F]{6}", brand):
+        raise ValueError("Invalid accent color.")
+    tokens = {"brand": brand, "minimum_target": 48, "spacing": [4, 8, 12, 16, 24, 32],
+              "radius": 16, "typography": ["title", "body", "supporting"]}
+    palettes = {
+        "light": dict(background="#FFFFFF", surface="#F1F5F9", text="#0F172A", muted="#475569"),
+        "dark": dict(background="#0F172A", surface="#1E293B", text="#F8FAFC", muted="#CBD5E1"),
+    }
+    rgb = [int(brand[i:i+2], 16) for i in (1, 3, 5)]
+    for mode, palette in palettes.items():
+        target = 0 if mode == "light" else 255
+        for step in range(101):
+            accent = "#" + "".join(f"{round(v + (target-v)*step/100):02X}" for v in rgb)
+            if all(_design_contrast(accent, palette[bg]) >= 4.5 for bg in ("background", "surface")):
+                break
+        palette["accent"] = accent
+        palette["on_accent"] = max(("#FFFFFF", "#000000"), key=lambda color: _design_contrast(color, accent))
+        ratios = [_design_contrast(palette[role], palette[bg])
+                  for role in ("text", "muted", "accent") for bg in ("background", "surface")]
+        ratios.append(_design_contrast(palette["on_accent"], accent))
+        palette["minimum_contrast"] = min(ratios)
+        tokens[mode] = palette
+    return tokens
+
+
+def _design_system_files(req: DesignSystemRequest, tokens: Dict[str, Any]) -> Dict[str, str]:
+    roles = ("background", "surface", "text", "muted", "accent", "on_accent")
+    def arguments(mode, style):
+        colors = [tokens[mode][role][1:] for role in roles]
+        if style == "swift":
+            return ", ".join("0x" + color for color in colors)
+        return ", ".join("Color(0xFF" + color + ")" for color in colors)
+    swift = '''import SwiftUI
+
+private struct DeckPalette {
+    let background, surface, text, muted, accent, onAccent: Color
+    init(_ bg: UInt32, _ surface: UInt32, _ text: UInt32, _ muted: UInt32, _ accent: UInt32, _ onAccent: UInt32) {
+        func color(_ v: UInt32) -> Color {
+            Color(red: Double((v >> 16) & 255) / 255, green: Double((v >> 8) & 255) / 255, blue: Double(v & 255) / 255)
+        }
+        self.background = color(bg); self.surface = color(surface); self.text = color(text)
+        self.muted = color(muted); self.accent = color(accent); self.onAccent = color(onAccent)
+    }
+    static let light = DeckPalette(@LIGHT@)
+    static let dark = DeckPalette(@DARK@)
+}
+
+struct DeckDesignSystemDemo: View {
+    @State private var mode = "@MODE@"
+    @State private var language = "@LANG@"
+    var body: some View {
+        DeckDesignContent(mode: $mode, language: $language)
+            .preferredColorScheme(mode == "dark" ? .dark : mode == "light" ? .light : nil)
+            .environment(\\.layoutDirection, language == "ar" ? .rightToLeft : .leftToRight)
+            .environment(\\.locale, Locale(identifier: language))
+    }
+}
+
+private struct DeckDesignContent: View {
+    @Binding var mode: String
+    @Binding var language: String
+    @Environment(\\.colorScheme) private var scheme
+    private var palette: DeckPalette { scheme == .dark ? .dark : .light }
+    private func label(_ ar: String, _ en: String) -> String { language == "ar" ? ar : en }
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(label("نظام التصميم", "Design system")).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Text(label("الألوان والخطوط تستجيب للإعدادات", "Colors and typography adapt to settings"))
+                    .font(.body).foregroundStyle(palette.muted)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(label("المظهر", "Appearance")).font(.headline)
+                    Picker(label("المظهر", "Appearance"), selection: $mode) {
+                        Text(label("تلقائي", "System")).tag("system")
+                        Text(label("فاتح", "Light")).tag("light")
+                        Text(label("داكن", "Dark")).tag("dark")
+                    }.pickerStyle(.menu).frame(minHeight: 48)
+                    Button {
+                        language = language == "ar" ? "en" : "ar"
+                    } label: {
+                        Text(label("English", "العربية")).font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .foregroundStyle(palette.onAccent).background(palette.accent, in: RoundedRectangle(cornerRadius: 12))
+                    }.buttonStyle(.plain).accessibilityHint(label("تغيير لغة الواجهة", "Change interface language"))
+                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 16))
+            }.padding(16).foregroundStyle(palette.text).tint(palette.accent)
+        }.background(palette.background.ignoresSafeArea())
+    }
+}
+'''
+    kotlin = '''package colabdeck.design
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+
+private data class DeckPalette(val background: Color, val surface: Color, val text: Color,
+    val muted: Color, val accent: Color, val onAccent: Color)
+private val light = DeckPalette(@LIGHT@)
+private val dark = DeckPalette(@DARK@)
+
+@Composable
+fun DeckDesignSystemDemo() {
+    var mode by rememberSaveable { mutableStateOf("@MODE@") }
+    var language by rememberSaveable { mutableStateOf("@LANG@") }
+    val isDark = mode == "dark" || (mode == "system" && isSystemInDarkTheme())
+    val p = if (isDark) dark else light
+    val colors = if (isDark) darkColorScheme(primary=p.accent, onPrimary=p.onAccent,
+        background=p.background, onBackground=p.text, surface=p.surface, onSurface=p.text)
+    else lightColorScheme(primary=p.accent, onPrimary=p.onAccent,
+        background=p.background, onBackground=p.text, surface=p.surface, onSurface=p.text)
+    fun label(ar: String, en: String) = if (language == "ar") ar else en
+    CompositionLocalProvider(LocalLayoutDirection provides if (language == "ar") LayoutDirection.Rtl else LayoutDirection.Ltr) {
+        MaterialTheme(colorScheme=colors) {
+            Column(Modifier.fillMaxSize().background(p.background).verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement=Arrangement.spacedBy(16.dp)) {
+                Text(label("نظام التصميم", "Design system"), Modifier.semantics { heading() },
+                    color=p.text, style=MaterialTheme.typography.headlineSmall)
+                Text(label("الألوان والخطوط تستجيب للإعدادات", "Colors and typography adapt to settings"), color=p.muted)
+                Column(Modifier.fillMaxWidth().background(p.surface, RoundedCornerShape(16.dp)).padding(16.dp),
+                    verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                    Text(label("المظهر", "Appearance"), color=p.text, style=MaterialTheme.typography.titleMedium)
+                    Column(Modifier.selectableGroup()) {
+                        listOf("system" to label("تلقائي", "System"), "light" to label("فاتح", "Light"),
+                            "dark" to label("داكن", "Dark")).forEach { (value, title) ->
+                            Row(Modifier.fillMaxWidth().heightIn(min=48.dp)
+                                .selectable(selected=mode==value, onClick={ mode=value }, role=Role.RadioButton),
+                                horizontalArrangement=Arrangement.spacedBy(8.dp),
+                                verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                                RadioButton(selected=mode==value, onClick=null)
+                                Text(title, color=p.text)
+                            }
+                        }
+                    }
+                    Button(onClick={ language=if(language=="ar") "en" else "ar" },
+                        modifier=Modifier.fillMaxWidth().heightIn(min=48.dp),
+                        colors=ButtonDefaults.buttonColors(containerColor=p.accent, contentColor=p.onAccent)) {
+                        Text(label("English", "العربية"))
+                    }
+                }
+            }
+        }
+    }
+}
+'''
+    dart = '''import 'package:flutter/material.dart';
+
+class _DeckPalette {
+  const _DeckPalette(this.background, this.surface, this.text, this.muted, this.accent, this.onAccent);
+  final Color background, surface, text, muted, accent, onAccent;
+}
+const _light = _DeckPalette(@LIGHT@);
+const _dark = _DeckPalette(@DARK@);
+
+class DeckDesignSystemDemo extends StatefulWidget {
+  const DeckDesignSystemDemo({super.key});
+  @override
+  State<DeckDesignSystemDemo> createState() => _DeckDesignSystemDemoState();
+}
+class _DeckDesignSystemDemoState extends State<DeckDesignSystemDemo> {
+  String mode = '@MODE@';
+  String language = '@LANG@';
+  String label(String ar, String en) => language == 'ar' ? ar : en;
+  @override
+  Widget build(BuildContext context) {
+    final isDark = mode == 'dark' || (mode == 'system' && MediaQuery.platformBrightnessOf(context) == Brightness.dark);
+    final p = isDark ? _dark : _light;
+    final colors = ColorScheme.fromSeed(seedColor: p.accent, brightness: isDark ? Brightness.dark : Brightness.light)
+        .copyWith(primary: p.accent, onPrimary: p.onAccent, surface: p.surface, onSurface: p.text);
+    return Directionality(
+      textDirection: language == 'ar' ? TextDirection.rtl : TextDirection.ltr,
+      child: Theme(data: ThemeData(useMaterial3: true, colorScheme: colors, scaffoldBackgroundColor: p.background),
+        child: Scaffold(body: SafeArea(child: SingleChildScrollView(padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Semantics(header: true, child: Text(label('نظام التصميم', 'Design system'),
+              style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: p.text))),
+            const SizedBox(height: 16),
+            Text(label('الألوان والخطوط تستجيب للإعدادات', 'Colors and typography adapt to settings'), style: TextStyle(color: p.muted)),
+            const SizedBox(height: 16),
+            DecoratedBox(decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(16)),
+              child: Padding(padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Text(label('المظهر', 'Appearance'), style: TextStyle(color: p.text, fontWeight: FontWeight.bold)),
+                for (final choice in ['system', 'light', 'dark'])
+                  RadioListTile<String>(title: Text(choice == 'system' ? label('تلقائي', 'System') :
+                    choice == 'light' ? label('فاتح', 'Light') : label('داكن', 'Dark'), style: TextStyle(color: p.text)),
+                    value: choice, groupValue: mode, onChanged: (next) { if (next != null) setState(() => mode = next); }),
+                FilledButton(style: FilledButton.styleFrom(backgroundColor: p.accent, foregroundColor: p.onAccent,
+                    minimumSize: const Size(48,48)),
+                  onPressed: () => setState(() => language = language == 'ar' ? 'en' : 'ar'),
+                  child: Text(label('English', 'العربية'))),
+              ]))),
+          ]))))),
+    );
+  }
+}
+'''
+    files = {"tokens.json": json.dumps(tokens, ensure_ascii=False, indent=2) + "\n",
+             "README.md": '''# Design system draft
+No project files were changed. Copy reviewed sources into the matching target.
+SwiftUI: present DeckDesignSystemDemo. Compose: call colabdeck.design.DeckDesignSystemDemo()
+from Material3 content. Flutter: use DeckDesignSystemDemo under MaterialApp.
+Both light and dark palettes use contrast-tested text/accent pairs (minimum 4.5:1);
+the original brand is retained in tokens.json, with accessible variants per mode.
+Examples allow system/light/dark and Arabic/English, with RTL, scalable text,
+heading semantics, text labels and >=48 point/dp primary targets.
+Integrate preferences with the app's own persistence and platform localization.
+Test actual screens with VoiceOver/TalkBack, large text, reduced motion and devices;
+palette checks alone do not establish accessibility compliance. No build was run.
+'''}
+    for platform, path, source, style in (
+        ("ios_ipa", "ios/DesignSystem.swift", swift, "swift"),
+        ("android_apk", "android/DesignSystem.kt", kotlin, "kotlin"),
+        ("flutter", "flutter/design_system.dart", dart, "dart"),
+    ):
+        if req.platform == platform or req.platform == "both" and platform != "flutter":
+            for placeholder, value in {"@MODE@": req.appearance, "@LANG@": req.language,
+                                       "@LIGHT@": arguments("light", style), "@DARK@": arguments("dark", style)}.items():
+                source = source.replace(placeholder, value)
+            files[path] = source
+    return files
+
+
+@app.post("/api/app/design-system", dependencies=[Depends(verify_token)])
+def design_system_endpoint(req: DesignSystemRequest) -> Dict[str, Any]:
+    try:
+        root = _safe_workspace_path(req.subdir)
+        if root == WORKSPACE_DIR.resolve() or not root.is_dir():
+            raise ValueError("Select an existing project directory.")
+        tokens = _design_tokens(req.accent_color)
+        tokens.update(appearance=req.appearance, language=req.language)
+        files = _design_system_files(req, tokens)
+        output = "design-kits/" + uuid.uuid4().hex
+        dest = _safe_workspace_path(output)
+        dest.mkdir(parents=True, exist_ok=False, mode=0o700)
+        for relative, content in files.items():
+            target = _safe_workspace_path(output + "/" + relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8", newline="\n")
+        return {"status": "draft", "output_dir": output, "files": sorted(files),
+                "platform": req.platform, "tokens": tokens}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

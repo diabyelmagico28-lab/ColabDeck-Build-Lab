@@ -70,6 +70,146 @@
         "en": { "stringUnit": { "state": "translated", "value": "Memory & Plugins" } },
         "de": { "stringUnit": { "state": "translated", "value": "Speicher & Plugins" } }
       }
+    },
+    "نظام التصميم": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "نظام التصميم" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Design system" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Designsystem" } }
+      }
+    },
+    "المظهر الافتراضي": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "المظهر الافتراضي" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Default appearance" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Standarddarstellung" } }
+      }
+    },
+    "تلقائي": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "تلقائي" } },
+        "en": { "stringUnit": { "state": "translated", "value": "System" } },
+        "de": { "stringUnit": { "state": "translated", "value": "System" } }
+      }
+    },
+    "فاتح": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "فاتح" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Light" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Hell" } }
+      }
+    },
+    "داكن": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "داكن" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Dark" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Dunkel" } }
+      }
+    },
+    "ثيمات فاتحة وداكنة، ألوان متباينة، خطوط مرنة، ودعم العربية والإنجليزية.": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "ثيمات فاتحة وداكنة، ألوان متباينة، خطوط مرنة، ودعم العربية والإنجليزية." } },
+        "en": { "stringUnit": { "state": "translated", "value": "Light and dark themes, contrasting colors, scalable text, and Arabic and English support." } },
+        "de": { "stringUnit": { "state": "translated", "value": "Helle und dunkle Designs, kontrastreiche Farben, skalierbarer Text und Arabisch/Englisch." } }
+      }
+    },
+    "توليد Design System Kit": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "توليد Design System Kit" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Generate design system kit" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Designsystem-Kit erstellen" } }
+      }
+    },
+    "جاري التوليد": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "جاري التوليد" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Generating" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Wird erstellt" } }
+      }
+    },
+    "مسودة فقط؛ الملفات الأصلية لم تتغير. راجع الملفات واختبر الوصول على الجهاز.": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "مسودة فقط؛ الملفات الأصلية لم تتغير. راجع الملفات واختبر الوصول على الجهاز." } },
+        "en": { "stringUnit": { "state": "translated", "value": "Draft only; original files are unchanged. Review files and test accessibility on a device." } },
+        "de": { "stringUnit": { "state": "translated", "value": "Nur Entwurf; Originaldateien bleiben unverändert. Dateien prüfen und Barrierefreiheit am Gerät testen." } }
+      }
+    },
+    "نص ثانوي": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "نص ثانوي" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Supporting text" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Sekundärtext" } }
+      }
+    },
+    "لون الهوية": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "لون الهوية" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Brand color" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Markenfarbe" } }
+      }
+    },
+    "أقل تباين: %.2f:1": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "أقل تباين: %.2f:1" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Minimum contrast: %.2f:1" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Minimaler Kontrast: %.2f:1" } }
+      }
+    },
+    "المحتوى المعروض غير كامل.": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "المحتوى المعروض غير كامل." } },
+        "en": { "stringUnit": { "state": "translated", "value": "The displayed content is incomplete." } },
+        "de": { "stringUnit": { "state": "translated", "value": "Der angezeigte Inhalt ist unvollständig." } }
+      }
+    },
+    "المظهر": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "المظهر" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Appearance" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Darstellung" } }
+      }
+    },
+    "مظهر التطبيق": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "مظهر التطبيق" } },
+        "en": { "stringUnit": { "state": "translated", "value": "App appearance" } },
+        "de": { "stringUnit": { "state": "translated", "value": "App-Darstellung" } }
+      }
+    },
+    "لغة الواجهة والاتجاه": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "لغة الواجهة والاتجاه" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Interface language and direction" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Sprache und Schreibrichtung" } }
+      }
+    },
+    "الترجمة الكاملة للواجهات قيد الاستكمال — تم تحويل اتجاه العرض إلى LTR.": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "الترجمة الكاملة للواجهات قيد الاستكمال — تم تحويل اتجاه العرض إلى LTR." } },
+        "en": { "stringUnit": { "state": "translated", "value": "Interface translation is still in progress — layout is now left to right." } },
+        "de": { "stringUnit": { "state": "translated", "value": "Die Übersetzung ist noch nicht vollständig — Layout jetzt von links nach rechts." } }
+      }
+    },
+    "اللغة الأساسية": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "اللغة الأساسية" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Primary language" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Hauptsprache" } }
+      }
+    },
+    "مجلد المشروع داخل Workspace": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "مجلد المشروع داخل Workspace" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Project folder in workspace" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Projektordner im Arbeitsbereich" } }
+      }
+    },
+    "اسم التطبيق": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "اسم التطبيق" } },
+        "en": { "stringUnit": { "state": "translated", "value": "App name" } },
+        "de": { "stringUnit": { "state": "translated", "value": "App-Name" } }
+      }
     }
   },
   "version": "1.0"

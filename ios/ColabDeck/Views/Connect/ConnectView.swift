@@ -645,7 +645,7 @@ struct ConnectView: View {
                 Section("المظهر") {
                     Picker("مظهر التطبيق", selection: $session.appearance) {
                         ForEach(AppAppearance.allCases) { item in
-                            Text(item.arabicTitle).tag(item)
+                            Text(LocalizedStringKey(item.arabicTitle)).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)

@@ -281,6 +281,10 @@ struct AppFactoryGitHubSheet: View {
 
             screenshotStoreSection
             backendKitSection
+            DesignSystemKitSection(client: factoryAPI, subdir: subdir, platform: platform,
+                                   accent: accentColor, language: primaryLanguage)
+                .id([subdir, platform, accentColor, primaryLanguage].joined(separator: "|"))
+                .disabled(isWorking)
 
             localBuildSection
 
