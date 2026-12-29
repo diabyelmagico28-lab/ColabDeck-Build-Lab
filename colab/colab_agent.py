@@ -6897,14 +6897,28 @@ class DevelopmentConsent(BaseModel):
     approve_build: bool = False
 
 
+class ReviewSelection(BaseModel):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    accepted_files: list[str] = Field(max_length=500)
+    rejected_files: list[str] = Field(max_length=500)
+    build_branch: bool = False
+    create_pr: bool = False
+
+
+class ReviewConsent(DevelopmentConsent):
+    approve_pr: bool = False
+
+
 _BUILD_CONSENTS = {}
+_REVIEW_CONSENTS = {}
+_PUBLISHING = set()
 
 
 def _reviewed_development(run_id):
     directory = _develop_directory(run_id)
     with STATE.lock:
         run = STATE.agent_runs.get(run_id)
-        if not run or run["mode"] != "develop" or run["status"] != "completed":
+        if run_id in _DEVELOPING or not run or run["mode"] != "develop" or run["status"] != "completed":
             raise HTTPException(409, "لم تكتمل مراجعة التعديلات")
     if (directory / "published.json").exists():
         raise HTTPException(409, "تم نشر هذه النسخة مسبقًا")
@@ -6929,18 +6943,101 @@ def publish_development(run_id: str, consent: DevelopmentConsent):
     if not consent.approve_push or not consent.approve_build:
         raise HTTPException(403, "يلزم تصريح صريح بالرفع والبناء")
     with STATE.lock:
+        if run_id in _PUBLISHING:
+            raise HTTPException(409, "Publication already in progress.")
         approval = _BUILD_CONSENTS.pop(run_id, None)
-    if not approval or approval[:2] != (consent.nonce, consent.digest) or time.monotonic() > approval[2]:
-        raise HTTPException(409, "أعد مراجعة طلب البناء")
-    directory, preview = _reviewed_development(run_id)
-    if preview["digest"] != consent.digest:
-        raise HTTPException(409, "تغيّرت التعديلات")
+        if not approval or approval[:2] != (consent.nonce, consent.digest) or time.monotonic() > approval[2]:
+            raise HTTPException(409, "Review approval expired or invalid.")
+        _PUBLISHING.add(run_id)
     try:
-        result = agent_core.publish(preview, consent.github_token, _github_api_request)
-    except ValueError as exc:
+        directory, preview = _reviewed_development(run_id)
+        if preview["digest"] != consent.digest:
+            raise HTTPException(409, "Changes no longer match the review.")
+        try:
+            result = agent_core.publish(preview, consent.github_token, _github_api_request)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        _atomic_json(directory/"published.json", result)
+        return result
+    finally:
+        with STATE.lock:
+            _PUBLISHING.discard(run_id)
+
+
+@app.get("/api/agent/runs/{run_id}/review-files", dependencies=[Depends(verify_token)])
+def review_files(run_id: str):
+    directory, reviewed = _reviewed_development(run_id)
+    try:
+        return agent_core.review_manifest(directory, run_id, reviewed=reviewed)
+    except (ValueError, OSError):
+        raise HTTPException(409, "File review unavailable.")
+
+
+@app.get("/api/agent/runs/{run_id}/review-file", dependencies=[Depends(verify_token)])
+def review_file(run_id: str, digest: str, path: str, offset: int = 0):
+    directory, reviewed = _reviewed_development(run_id)
+    try:
+        return agent_core.review_file(directory, run_id, digest, path, offset, reviewed=reviewed)
+    except (ValueError, OSError):
+        raise HTTPException(409, "Invalid or stale file review.")
+
+
+@app.post("/api/agent/runs/{run_id}/review-preview", dependencies=[Depends(verify_token)])
+def review_preview(run_id: str, selection: ReviewSelection):
+    directory, reviewed = _reviewed_development(run_id)
+    try:
+        plan = agent_core.selection_preview(directory, run_id, selection.digest,
+                    selection.accepted_files, selection.rejected_files, build_branch=selection.build_branch,
+                    create_pr=selection.create_pr, reviewed=reviewed)
+    except (ValueError, OSError) as exc:
         raise HTTPException(409, str(exc))
-    _atomic_json(directory/"published.json", result)
-    return result
+    nonce = secrets.token_urlsafe(24)
+    with STATE.lock:
+        _REVIEW_CONSENTS[run_id] = (nonce, plan["digest"], time.monotonic()+300, selection.model_copy(deep=True))
+    plan.pop("changes")
+    return dict(plan, nonce=nonce)
+
+
+@app.post("/api/agent/runs/{run_id}/publish-review", dependencies=[Depends(verify_token)])
+def publish_review(run_id: str, consent: ReviewConsent):
+    # Even a review branch or draft PR may trigger CI configured on GitHub.
+    if not consent.approve_push or not consent.approve_build:
+        raise HTTPException(403, "Explicit branch and potential CI approval required.")
+    with STATE.lock:
+        if run_id in _PUBLISHING:
+            raise HTTPException(409, "Publication already in progress.")
+        approval = _REVIEW_CONSENTS.get(run_id)
+        if not approval or approval[:2] != (consent.nonce, consent.digest) or time.monotonic() > approval[2]:
+            raise HTTPException(409, "Review approval expired or invalid.")
+        selection = approval[3]
+        if selection.create_pr != consent.approve_pr:
+            raise HTTPException(403, "Draft PR approval must match the reviewed plan.")
+        _REVIEW_CONSENTS.pop(run_id)
+        _PUBLISHING.add(run_id)
+    try:
+        directory, reviewed = _reviewed_development(run_id)
+        try:
+            plan = agent_core.selection_preview(directory, run_id, selection.digest,
+                        selection.accepted_files, selection.rejected_files, build_branch=selection.build_branch,
+                        create_pr=selection.create_pr, reviewed=reviewed)
+            if plan["digest"] != consent.digest:
+                raise ValueError("Changes no longer match the review.")
+            result = agent_core.publish(plan, consent.github_token, _github_api_request, review_branch=True)
+        except (ValueError, OSError, KeyError, TypeError):
+            raise HTTPException(409, "Publication could not be confirmed. Check the target branch before retrying.")
+        result["pr_status"] = "pending" if selection.create_pr else "not_requested"
+        _atomic_json(directory/"published.json", result)
+        if selection.create_pr:
+            try:
+                result["pr_number"] = agent_core.create_review_pr(plan, result["commit"], consent.github_token, _github_api_request)
+                result["pr_status"] = "created"
+            except (ValueError, OSError, KeyError, TypeError, AttributeError):
+                result["pr_status"] = "unconfirmed"
+            _atomic_json(directory/"published.json", result)
+        return result
+    finally:
+        with STATE.lock:
+            _PUBLISHING.discard(run_id)
 
 
 def _tool_failed(tool, output):

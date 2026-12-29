@@ -1536,6 +1536,101 @@ struct DevelopmentBuildPreview: Decodable, Identifiable {
 
 struct DevelopmentPublication: Decodable {
     let branch, commit: String
+    let pr_number: Int?
+    let pr_status: String?
+}
+
+struct DevelopmentReviewFile: Decodable, Identifiable {
+    let path, status, digest: String
+    let additions, deletions, bytes: Int
+    let group: String?
+    let publishable: Bool
+    var id: String { path }
+}
+
+struct DevelopmentFileReview: Decodable, Identifiable {
+    let repository, source, base, digest: String
+    let files: [DevelopmentReviewFile]
+    var id: String { digest }
+}
+
+struct DevelopmentDiffPage: Decodable {
+    let path, digest, content: String
+    let offset, end, total_bytes: Int
+    let next_offset: Int?
+}
+
+struct DevelopmentReviewPlan: Decodable {
+    let repository, source, base, branch, digest, full_digest, nonce: String
+    let files, rejected_files: [String]
+    let build_branch, create_pr: Bool
+}
+
+extension ColabAPIClient {
+    private func reviewRequest<T: Decodable>(_ id: String, _ route: String, method: String = "GET",
+                                              body: Data? = nil, query: [URLQueryItem]? = nil) async throws -> T {
+        let req = try makeRequest(path: "/api/agent/runs/\(encodePathSegment(id))/\(route)",
+                                  method: method, body: body, timeoutInterval: route == "publish-review" ? 300 : 30,
+                                  queryItems: query)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    func developmentFileReview(_ id: String) async throws -> DevelopmentFileReview {
+        try await reviewRequest(id, "review-files")
+    }
+
+    func developmentFileDiff(_ id: String, review: DevelopmentFileReview, file: DevelopmentReviewFile,
+                             offset: Int) async throws -> DevelopmentDiffPage {
+        let page: DevelopmentDiffPage = try await reviewRequest(id, "review-file", query: [
+            URLQueryItem(name: "digest", value: review.digest), URLQueryItem(name: "path", value: file.path),
+            URLQueryItem(name: "offset", value: String(offset))
+        ])
+        guard page.path == file.path, page.digest == file.digest, page.offset == offset else {
+            throw URLError(.cannotParseResponse)
+        }
+        return page
+    }
+
+    func developmentReviewPlan(_ id: String, review: DevelopmentFileReview, accepted: [String],
+                               rejected: [String], buildBranch: Bool, createPR: Bool) async throws -> DevelopmentReviewPlan {
+        struct Selection: Encodable {
+            let digest: String
+            let accepted_files, rejected_files: [String]
+            let build_branch, create_pr: Bool
+        }
+        let selection = Selection(digest: review.digest, accepted_files: accepted, rejected_files: rejected,
+                                  build_branch: buildBranch, create_pr: createPR)
+        let plan: DevelopmentReviewPlan = try await reviewRequest(id, "review-preview", method: "POST",
+            body: JSONEncoder().encode(selection))
+        guard plan.repository == review.repository, plan.source == review.source, plan.base == review.base,
+              plan.full_digest == review.digest, plan.files.sorted() == accepted.sorted(),
+              plan.rejected_files.sorted() == rejected.sorted(), plan.build_branch == buildBranch,
+              plan.create_pr == createPR else { throw URLError(.cannotParseResponse) }
+        return plan
+    }
+
+    func publishFileReview(_ id: String, plan: DevelopmentReviewPlan, githubToken: String,
+                           approvePush: Bool, approveBuild: Bool, approvePR: Bool) async throws -> DevelopmentPublication {
+        struct Consent: Encodable {
+            let nonce, digest, github_token: String
+            let approve_push, approve_build, approve_pr: Bool
+        }
+        let prefix = plan.build_branch ? "build/agent-" : "review/agent-"
+        guard approvePush, approveBuild, approvePR == plan.create_pr, permitsDevelopmentToken, !githubToken.isEmpty,
+              plan.repository == "diabyelmagico28-lab/ColabDeck-Build-Lab",
+              id.range(of: "^agent_[a-f0-9]{10}$", options: .regularExpression) != nil,
+              plan.branch == prefix + String(id.dropFirst("agent_".count)),
+              !["main", "master"].contains(plan.source),
+              !plan.create_pr || plan.source == "lab-phase-4" else { throw URLError(.userAuthenticationRequired) }
+        let consent = Consent(nonce: plan.nonce, digest: plan.digest, github_token: githubToken,
+                              approve_push: approvePush, approve_build: approveBuild, approve_pr: approvePR)
+        let publication: DevelopmentPublication = try await reviewRequest(id, "publish-review", method: "POST",
+                                                               body: JSONEncoder().encode(consent))
+        guard publication.branch == plan.branch else { throw URLError(.cannotParseResponse) }
+        return publication
+    }
 }
 
 extension ColabAPIClient {

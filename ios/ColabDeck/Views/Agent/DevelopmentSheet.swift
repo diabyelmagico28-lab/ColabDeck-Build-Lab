@@ -130,10 +130,7 @@ struct DevelopmentProgress: View {
 private struct DevelopmentBuildButton: View {
     let id: String
     let client: ColabAPIClient
-    @EnvironmentObject private var session: SessionManager
-    @State private var preview: DevelopmentBuildPreview?
-    @State private var approvedPush = false
-    @State private var approvedBuild = false
+    @State private var review: DevelopmentFileReview?
     @State private var busy = false
     @State private var result: DevelopmentPublication?
     @State private var error: String?
@@ -141,63 +138,250 @@ private struct DevelopmentBuildButton: View {
     var body: some View {
         VStack(alignment: .leading) {
             if let result {
-                Text("تم رفع \(result.commit.prefix(9)). راجع نتيجة البناء على GitHub.")
+                Text("تم نشر الفرع \(result.branch) — \(result.commit.prefix(9))")
+                if let number = result.pr_number,
+                   let url = URL(string: "https://github.com/diabyelmagico28-lab/ColabDeck-Build-Lab/pull/\(number)") {
+                    Link("Draft PR #\(number)", destination: url)
+                } else if result.pr_status == "unconfirmed" || result.pr_status == "pending" {
+                    Text("تم نشر الفرع لكن لم يتم تأكيد إنشاء PR. تحقق من GitHub قبل المحاولة مجددًا.")
+                        .foregroundStyle(.orange)
+                }
                 if let url = URL(string: "https://github.com/diabyelmagico28-lab/ColabDeck-Build-Lab/actions?query=branch%3A\(result.branch)") {
-                    Link("متابعة البناء", destination: url)
+                    Link("متابعة CI على GitHub", destination: url)
                 }
             } else {
-                Button("مراجعة طلب الرفع والبناء") {
+                Button("مراجعة التعديلات ملف بملف") {
                     busy = true
-                    approvedPush = false
-                    approvedBuild = false
                     error = nil
                     Task {
                         defer { busy = false }
-                        do { preview = try await client.developmentPreview(id) }
+                        do { review = try await client.developmentFileReview(id) }
                         catch { self.error = error.localizedDescription }
                     }
                 }.disabled(busy)
             }
             if let error { Text(error).foregroundStyle(.red) }
         }
-        .sheet(item: $preview) { plan in
-            NavigationStack {
-                Form {
-                    Section("الوجهة") {
-                        Text(plan.repository)
-                        Text("\(plan.source) · \(plan.base.prefix(10))")
-                        Text(plan.branch)
-                        Text(plan.digest).font(.caption.monospaced()).textSelection(.enabled)
-                    }
-                    Section("الملفات") {
-                        ForEach(plan.files, id: \.self) { Text($0) }
-                    }
-                    Section {
-                        Text("سيُرسل مفتاح GitHub إلى \(client.baseURLString) لإنشاء فرع جديد. لا يتغير main. حذف الفرع لاحقًا لا يسترجع دقائق البناء.")
-                        Toggle("أوافق على رفع النسخة المراجعة", isOn: $approvedPush)
-                        Text("الرفع لهذا الفرع يبدأ بناء IPA غير موقّع عبر GitHub Actions. رصيد الحساب غير معروف وقد تُحتسب رسوم.")
-                        Toggle("أوافق على هذا البناء وتكلفته المحتملة", isOn: $approvedBuild)
-                        if !client.permitsDevelopmentToken { Text("يلزم اتصال HTTPS لإرسال مفتاح GitHub.") }
-                        if session.githubToken.isEmpty { Text("أضف مفتاح GitHub من إعدادات الجلسة.") }
-                        Button("رفع وبدء بناء واحد") {
-                            guard !busy else { return }
-                            busy = true
-                            let token = session.githubToken
-                            Task {
-                                defer { busy = false; preview = nil }
-                                do {
-                                    result = try await client.publishReviewedDevelopment(id, preview: plan, githubToken: token,
-                                        approvePush: approvedPush, approveBuild: approvedBuild)
-                                } catch { self.error = error.localizedDescription }
+        .sheet(item: $review) { manifest in
+            DevelopmentReviewSheet(id: id, client: client, review: manifest) { publication in
+                result = publication
+                review = nil
+            }
+        }
+    }
+}
+
+private struct DevelopmentReviewSheet: View {
+    let id: String
+    let client: ColabAPIClient
+    let review: DevelopmentFileReview
+    let onPublished: (DevelopmentPublication) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var session: SessionManager
+    @State private var decisions: [String: Bool] = [:]
+    @State private var buildBranch = false
+    @State private var createPR = false
+    @State private var plan: DevelopmentReviewPlan?
+    @State private var approvePush = false
+    @State private var approveBuild = false
+    @State private var approvePR = false
+    @State private var busy = false
+    @State private var error: String?
+
+    private var accepted: [String] { review.files.map(\.path).filter { decisions[$0] == true } }
+    private var rejected: [String] { review.files.map(\.path).filter { decisions[$0] == false } }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("المستودع") {
+                    Text(review.repository).font(.footnote)
+                    Text("\(review.source) — \(review.base.prefix(10))")
+                    Text("\(accepted.count) قبول · \(rejected.count) رفض · \(review.files.count - decisions.count) بدون قرار")
+                }
+                Section("الملفات") {
+                    ForEach(review.files) { file in
+                        VStack(alignment: .leading, spacing: 8) {
+                            NavigationLink {
+                                DevelopmentDiffView(id: id, client: client, review: review, file: file)
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Text(file.path).font(.footnote.monospaced()).textSelection(.enabled)
+                                    HStack {
+                                        Text("+\(file.additions)").foregroundStyle(.green)
+                                        Text("−\(file.deletions)").foregroundStyle(.red)
+                                        Text(file.status).foregroundStyle(.secondary)
+                                    }.font(.caption)
+                                }
                             }
-                        }
-                        .disabled(busy || !approvedPush || !approvedBuild || !client.permitsDevelopmentToken || session.githubToken.isEmpty)
+                            if file.group != nil {
+                                Text("ملفات مترابطة مع الدفاتر؛ القرار يشمل المجموعة.").font(.caption).foregroundStyle(.secondary)
+                            }
+                            if !file.publishable {
+                                Text("نشر حذف الملف غير مدعوم. يمكن رفضه.").font(.caption).foregroundStyle(.orange)
+                            }
+                            HStack {
+                                Button {
+                                    decide(file, true)
+                                } label: {
+                                    Label(decisions[file.path] == true ? "مقبول" : "قبول", systemImage: decisions[file.path] == true ? "checkmark.circle.fill" : "checkmark.circle")
+                                }
+                                .buttonStyle(.borderless).tint(.green)
+                                .disabled(!groupFiles(file).allSatisfy(\.publishable))
+                                Spacer()
+                                Button {
+                                    decide(file, false)
+                                } label: {
+                                    Label(decisions[file.path] == false ? "مرفوض" : "رفض", systemImage: decisions[file.path] == false ? "xmark.circle.fill" : "xmark.circle")
+                                }.buttonStyle(.borderless).tint(.red)
+                            }
+                        }.padding(.vertical, 3)
+                    }
+                }.disabled(busy)
+                Section("خطة النشر") {
+                    Toggle("فرع Build بدل فرع Review", isOn: $buildBranch)
+                    Toggle("إنشاء Draft PR", isOn: $createPR)
+                        .disabled(review.source != "lab-phase-4")
+                    Text("الملفات المرفوضة لا تُنشر ولا تُحذف من مساحة العمل. إنشاء الفرع أو PR قد يشغّل CI تلقائيًا حسب إعدادات GitHub.")
+                        .font(.footnote)
+                    Button("معاينة خطة النشر") {
+                        prepare()
+                    }.disabled(decisions.count != review.files.count || accepted.isEmpty)
+                }.disabled(busy)
+                if let plan {
+                    Section("الموافقة النهائية") {
+                        Text(plan.branch).font(.caption.monospaced())
+                        Text(plan.digest).font(.caption.monospaced()).textSelection(.enabled)
+                        Text("نشر \(plan.files.count) ملف، استبعاد \(plan.rejected_files.count) ملف.")
+                        if plan.create_pr { Text("Draft PR → \(plan.source)") }
+                        Text("المفتاح سيُرسل إلى \(client.baseURLString) عبر HTTPS لتنفيذ الخطة فقط.")
+                            .font(.caption)
+                        Toggle("أوافق على نشر الفرع الجديد", isOn: $approvePush)
+                        Toggle("أوافق على تشغيل CI/Build المحتمل", isOn: $approveBuild)
+                        if plan.create_pr { Toggle("أوافق على إنشاء Draft PR", isOn: $approvePR) }
+                        if !client.permitsDevelopmentToken { Text("يلزم HTTPS لإرسال مفتاح GitHub.") }
+                        if session.githubToken.isEmpty { Text("أضف مفتاح GitHub في الإعدادات أولًا.") }
+                        Button("تنفيذ الخطة المعتمدة") { publish(plan) }
+                            .disabled(!approvePush || !approveBuild || (plan.create_pr && !approvePR)
+                                      || !client.permitsDevelopmentToken || session.githubToken.isEmpty)
                     }.disabled(busy)
                 }
-                .navigationTitle("موافقة مستقلة")
-                .interactiveDismissDisabled(busy)
-                .toolbar { Button("إلغاء") { preview = nil }.disabled(busy) }
+                if busy { ProgressView() }
+                if let error { Text(error).foregroundStyle(.red) }
             }
+            .navigationTitle("مراجعة Diff")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(busy)
+            .onChange(of: buildBranch) { _, _ in invalidate() }
+            .onChange(of: createPR) { _, _ in invalidate() }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("إغلاق") { dismiss() }.disabled(busy) } }
+        }
+    }
+
+    private func groupFiles(_ file: DevelopmentReviewFile) -> [DevelopmentReviewFile] {
+        guard let group = file.group else { return [file] }
+        return review.files.filter { $0.group == group }
+    }
+
+    private func decide(_ file: DevelopmentReviewFile, _ accept: Bool) {
+        for item in groupFiles(file) { decisions[item.path] = accept }
+        invalidate()
+    }
+
+    private func invalidate() {
+        plan = nil
+        approvePush = false
+        approveBuild = false
+        approvePR = false
+        error = nil
+    }
+
+    private func prepare() {
+        invalidate()
+        busy = true
+        let yes = accepted, no = rejected, build = buildBranch, pr = createPR
+        Task {
+            defer { busy = false }
+            do {
+                plan = try await client.developmentReviewPlan(id, review: review, accepted: yes, rejected: no,
+                                                              buildBranch: build, createPR: pr)
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func publish(_ plan: DevelopmentReviewPlan) {
+        busy = true
+        let token = session.githubToken, push = approvePush, build = approveBuild, pr = approvePR
+        Task {
+            defer { busy = false }
+            do {
+                let publication = try await client.publishFileReview(id, plan: plan, githubToken: token,
+                                                                     approvePush: push, approveBuild: build, approvePR: pr)
+                onPublished(publication)
+            } catch {
+                invalidate()
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct DevelopmentDiffView: View {
+    let id: String
+    let client: ColabAPIClient
+    let review: DevelopmentFileReview
+    let file: DevelopmentReviewFile
+    @State private var page: DevelopmentDiffPage?
+    @State private var history: [Int] = []
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if let page {
+                Text("\(page.offset)–\(page.end) / \(page.total_bytes) bytes")
+                    .font(.caption.monospaced())
+                ScrollView([.horizontal, .vertical]) {
+                    Text(verbatim: page.content)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack {
+                    Button("السابق") {
+                        if let target = history.last { load(target, backward: true) }
+                    }.disabled(busy || history.isEmpty)
+                    Spacer()
+                    Button("التالي") {
+                        if let target = page.next_offset { load(target, backward: false) }
+                    }.disabled(busy || page.next_offset == nil)
+                }
+            }
+            if busy { ProgressView() }
+            if let error {
+                Text(error).foregroundStyle(.red)
+                if page == nil { Button("إعادة المحاولة") { load(0, backward: false) }.disabled(busy) }
+            }
+        }
+        .padding()
+        .navigationTitle(file.path)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if page == nil && !busy { load(0, backward: false) } }
+    }
+
+    private func load(_ offset: Int, backward: Bool) {
+        guard !busy else { return }
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                let newPage = try await client.developmentFileDiff(id, review: review, file: file, offset: offset)
+                if backward { _ = history.popLast() }
+                else if let page { history.append(page.offset) }
+                page = newPage
+            } catch { self.error = error.localizedDescription }
         }
     }
 }

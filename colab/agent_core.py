@@ -19,9 +19,31 @@ SKIP = {".git", ".build", ".swiftpm", "node_modules", "DerivedData", "Pods", "__
 TEXT = {".swift",".py",".yaml",".yml",".json",".txt",".md",".plist",".js",".ts",".jsx",".tsx",
         ".m",".h",".kt",".java",".dart",".css",".html",".cjs",".toml",".xml",".gradle"}
 PAYLOADS = {"AGENT_B64":"colab/colab_agent.py", "CATALOG_B64":"colab/model_catalog.json",
-            "CORE_B64":"colab/agent_core.py", "WORKER_B64":"colab/rpc_worker.py"}
+            "CORE_B64":"colab/agent_core.py", "WORKER_B64":"colab/rpc_worker.py",
+            "BACKEND_TEMPLATES_B64":"colab/backend_templates.py"}
 NOTEBOOKS = ("colab/ColabDeck_Launcher.ipynb","colab/Kaggle_Launcher.ipynb")
 SECRET = re.compile(r"(?i)(?:gh[pousr]_[a-z0-9]{25,}|github_pat_[\w]{25,}|AIza[\w-]{30,}|sk-[a-z0-9_-]{20,}|xoxb-[a-z0-9-]{20,}|hf_[a-z0-9]{25,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+
+
+def contains_secret(name, text):
+    """Inspect notebook source, not random-looking compressed payload bytes."""
+    if name not in NOTEBOOKS:
+        return SECRET.search(text) is not None
+    try:
+        obj = json.loads(text)
+        cell = obj["cells"][1]
+        src = "".join(cell["source"])
+        pattern = r'(?m)^(' + "|".join(PAYLOADS) + r') = "([A-Za-z0-9+/=]+)"$'
+        def inspect(match):
+            decoder = zlib.decompressobj()
+            plain = decoder.decompress(base64.b64decode(match[2], validate=True), 16*1024*1024)
+            if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail or SECRET.search(plain.decode("utf-8")):
+                raise ValueError("Unsafe embedded payload")
+            return match[1] + ' = "[checked payload]"'
+        cell["source"] = re.sub(pattern, inspect, src).splitlines(True)
+        return SECRET.search(json.dumps(obj, ensure_ascii=False)) is not None
+    except (ValueError, TypeError, IndexError, KeyError, zlib.error):
+        return True
 
 
 def sha(data):
@@ -185,7 +207,7 @@ class Project:
 
     def data(self,name):
         data=self.path(name).read_bytes()
-        if SECRET.search(data.decode("utf-8")):
+        if contains_secret(name, data.decode("utf-8")):
             raise ValueError("ملف يحتوي بيانات حساسة")
         return data
 
@@ -224,7 +246,7 @@ class Project:
         p=self.path(name,write=not generated)
         if (p.read_bytes().decode() if p.exists() else None)!=before:
             raise ValueError("تعارض تعديل. اقرأ النسخة الحالية.")
-        if after==before or (after and SECRET.search(after)):
+        if after==before or (after and contains_secret(name, after)):
             raise ValueError("تعديل مكرر أو يحتوي مفتاحًا")
         self.edits.append(dict(path=name,before=before,after=after,pending=True))
         self.persist()
@@ -256,7 +278,7 @@ class Project:
             nb=json.loads(before)
             src="".join(nb["cells"][1]["source"])
             for key,rel in PAYLOADS.items():
-                if key=="CORE_B64" and not self.path(rel).exists() and key not in src:
+                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64") and not self.path(rel).exists() and key not in src:
                     continue  # Legacy checkout predating the separate development engine.
                 payload=base64.b64encode(zlib.compress(self.data(rel),9)).decode()
                 src,n=re.subn(r'(?m)^'+key+r' = "[^"]+"',key+' = "'+payload+'"',src)
@@ -273,7 +295,7 @@ class Project:
         for key,rel in PAYLOADS.items():
             match=re.search(r'(?m)^'+key+r' = "([^"]+)"',src)
             if not match:
-                if key=="CORE_B64" and not self.path(rel).exists():
+                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64") and not self.path(rel).exists():
                     continue
                 raise ValueError(f"{name} missing {key}")
             embedded=zlib.decompress(base64.b64decode(match.group(1)))
@@ -824,7 +846,7 @@ def develop(directory,req,api,ask,approve,log,stop,seconds=1800,delimiter_check=
             # Large embedded launcher payloads are derived from the other reviewed files.
             # Show their fingerprints instead of sending base64 to a model.
             visible="".join((line[:38]+"… SHA256 "+sha(line.encode())+"\n")
-                            if len(line)>1000 and re.match(r'^[+-]\s*"(?:AGENT|CORE|CATALOG)_B64 = ',line)
+                            if len(line)>1000 and re.match(r'^[+-]\s*"(?:AGENT|CORE|CATALOG|WORKER|BACKEND_TEMPLATES)_B64 = ',line)
                             else line for line in changes.splitlines(True))
             digest=sha(changes.encode())
             if state.get("review_digest")!=digest:
@@ -965,7 +987,7 @@ def build_preview(directory,run_id):
                 digest=sha(diff),changes=changed)
 
 
-def publish(preview,token,api):
+def publish(preview,token,api, *, review_branch=False):
     """Only called from the independent iOS approval endpoint. Never update an existing ref."""
     prefix="/repos/"+REPO
     def call(method,path,payload=None):
@@ -978,7 +1000,7 @@ def publish(preview,token,api):
     if current["object"]["sha"]!=preview["base"]:
         raise ValueError("تغيّر الفرع الأصلي. أعد المراجعة على النسخة الجديدة.")
     branch=preview["branch"]
-    if not re.fullmatch("build/agent-[0-9a-f]{10}",branch):
+    if not re.fullmatch("(?:build|review)/agent-[0-9a-f]{10}" if review_branch else "build/agent-[0-9a-f]{10}",branch):
         raise ValueError("Invalid target branch")
     original=call("GET","/git/commits/"+preview["base"])
     tree=[]
@@ -995,3 +1017,110 @@ def publish(preview,token,api):
     if created["ref"]!=ref or created["object"]["sha"]!=commit["sha"]:
         raise ValueError("تعذّر تأكيد فرع البناء")
     return dict(branch=branch,commit=commit["sha"])
+
+def review_group(changes):
+    """Derived notebook payloads cannot be published separately from changed sources."""
+    related = set(PAYLOADS.values()) | set(NOTEBOOKS) | {"colab/build_notebook.py"}
+    return sorted(set(changes) & related)
+
+
+def _file_patch(path, change):
+    before, after = change
+    if any(text is not None and contains_secret(path, text) for text in (before, after)):
+        raise ValueError("Sensitive file content; review blocked.")
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                   for line in difflib.unified_diff((before or "").splitlines(True), (after or "").splitlines(True),
+                        "a/" + path if before is not None else "/dev/null",
+                        "b/" + path if after is not None else "/dev/null"))
+
+
+def review_manifest(directory, run_id, *, reviewed=None):
+    preview = reviewed if reviewed is not None else build_preview(directory, run_id)
+    changes = preview["changes"]
+    group = set(review_group(changes))
+    files = []
+    for path in sorted(changes):
+        before, after = changes[path]
+        raw = _file_patch(path, changes[path]).encode()
+        lines = raw.decode().splitlines()
+        body = lines[2:]  # Ignore the two unified-diff headers.
+        files.append(dict(path=path, status="added" if before is None else "deleted" if after is None else "modified",
+                          additions=sum(line.startswith("+") for line in body),
+                          deletions=sum(line.startswith("-") for line in body),
+                          bytes=len(raw), digest=sha(raw),
+                          group="notebook-payloads" if path in group else None,
+                          publishable=after is not None))
+    return dict(repository=preview["repository"], source=preview["source"], base=preview["base"],
+                digest=preview["digest"], files=files)
+
+
+def review_file(directory, run_id, digest, path, offset=0, *, reviewed=None):
+    preview = reviewed if reviewed is not None else build_preview(directory, run_id)
+    if preview["digest"] != digest or path not in preview["changes"]:
+        raise ValueError("Stale review or unknown file.")
+    raw = _file_patch(path, preview["changes"][path]).encode()
+    return dict(path=path, digest=sha(raw), **page(raw, offset, 16384))
+
+
+def selection_preview(directory, run_id, digest, accepted, rejected, *, build_branch, create_pr, reviewed=None):
+    full = reviewed if reviewed is not None else build_preview(directory, run_id)
+    all_files, yes, no = set(full["changes"]), set(accepted), set(rejected)
+    if full["digest"] != digest:
+        raise ValueError("Review changed. Refresh the diff.")
+    if (not yes or len(yes) != len(accepted) or len(no) != len(rejected) or yes & no
+            or yes | no != all_files):
+        raise ValueError("Every file needs exactly one decision and at least one must be accepted.")
+    if full["source"] in ("main", "master"):
+        raise ValueError("Protected base branch. Review from lab-phase-4.")
+    if create_pr and full["source"] != "lab-phase-4":
+        raise ValueError("Draft PRs are supported only against lab-phase-4.")
+    if full["repository"] != REPO or not re.fullmatch(r"agent_[a-f0-9]{10}", run_id):
+        raise ValueError("Invalid review target.")
+    group = set(review_group(full["changes"]))
+    if yes & group and not group <= yes:
+        raise ValueError("Accept or reject the notebook payload group together.")
+    if yes.intersection(set(PAYLOADS.values()) | set(NOTEBOOKS)) and not set(NOTEBOOKS) <= yes:
+        raise ValueError("Both generated notebooks must be accepted with their embedded payload changes.")
+    if yes.intersection(NOTEBOOKS):
+        project = Project(directory/"source")
+        for name in NOTEBOOKS:
+            project._check_notebook_payloads(name, json.loads(project.data(name)))
+    selected = {}
+    for path in sorted(yes):
+        change = full["changes"][path]
+        _file_patch(path, change)
+        if change[1] is None:
+            raise ValueError("Publishing file deletions is not supported; reject the deletion.")
+        selected[path] = change
+    plan = dict(repository=REPO, source=full["source"], base=full["base"],
+                branch=("build/agent-" if build_branch else "review/agent-")+run_id.removeprefix("agent_"),
+                full_digest=digest, files=sorted(yes), rejected_files=sorted(no), create_pr=create_pr,
+                build_branch=build_branch)
+    plan["digest"] = sha(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
+    return dict(plan, changes=selected)
+
+
+def create_review_pr(preview, commit, token, api):
+    """Create exactly one draft PR to the public lab branch; never merge or update refs."""
+    if (preview.get("repository") != REPO or preview.get("source") != "lab-phase-4"
+            or preview.get("create_pr") is not True
+            or not re.fullmatch(r"(?:review|build)/agent-[a-f0-9]{10}", preview.get("branch", ""))
+            or not re.fullmatch(r"[a-f0-9]{40}", commit)
+            or not re.fullmatch(r"[a-f0-9]{40}", preview.get("base", ""))):
+        raise ValueError("Invalid draft PR target.")
+    from urllib.parse import quote
+    prefix = "/repos/" + REPO
+    for ref, expected in ((preview["source"], preview["base"]), (preview["branch"], commit)):
+        code, current = api("GET", prefix + "/git/ref/heads/" + quote(ref, safe="/"), token)
+        if code != 200 or (current.get("object") or {}).get("sha") != expected:
+            raise ValueError("GitHub branch changed. Review again before creating a PR.")
+    code, result = api("POST", prefix + "/pulls", token, dict(
+        title="Reviewed ColabDeck changes " + preview["digest"][:12],
+        head=preview["branch"], base="lab-phase-4", draft=True,
+        body="User-selected source review. Review digest: " + preview["digest"]))
+    if (code != 201 or type(result.get("number")) is not int or result["number"] <= 0
+            or result.get("draft") is not True or (result.get("base") or {}).get("ref") != "lab-phase-4"
+            or (result.get("head") or {}).get("ref") != preview["branch"]
+            or (result.get("head") or {}).get("sha") != commit):
+        raise ValueError("Draft PR creation could not be confirmed.")
+    return result["number"]
