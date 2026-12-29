@@ -3759,6 +3759,9 @@ def _distribution_files(platform: str, name: str, bundle: str) -> Dict[str, str]
           plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" Sources/Info.plist
 """
         files[".github/workflows/screenshot-ios.yml"] = _screenshot_workflow("ios", name, setup, flutter)
+        if not flutter:
+            files["ios/UITests/FlowTests.swift"] = _UI_SWIFT_TEST
+            files[".github/workflows/ui-test-ios.yml"] = _ui_test_workflow("ios", name, setup)
         if flutter:
             setup += '      - run: flutter build ios --release --no-codesign --build-number="$GITHUB_RUN_NUMBER"\n'
         files["fastlane/Fastfile"] = _IOS_FASTFILE
@@ -3789,6 +3792,12 @@ def _distribution_files(platform: str, name: str, bundle: str) -> Dict[str, str]
           cp android/app/build/outputs/apk/release/app-release.apk signed/app.apk
           cp android/app/build/outputs/bundle/release/app-release.aab signed/app.aab"""
         files[".github/workflows/screenshot-android.yml"] = _screenshot_workflow("android", name, setup, flutter)
+        framework = "flutter" if flutter else "android"
+        if flutter:
+            files["integration_test/flow_test.dart"] = _UI_FLUTTER_TEST
+        else:
+            files[f"android/app/src/androidTest/java/{bundle.replace('.', '/')}/FlowTest.kt"] = _UI_ANDROID_TEST.replace("__PACKAGE__", bundle)
+        files[f".github/workflows/ui-test-{framework}.yml"] = _ui_test_workflow(framework, name, setup)
         files[".github/workflows/release-android.yml"] = _release_workflow(
             "android", bundle, setup, _ANDROID_RELEASE.replace("__BUILD__", build),
             ["ANDROID_KEYSTORE_BASE64", "ANDROID_STORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"],
@@ -3893,6 +3902,26 @@ targets:
           STRIP_SWIFT_SYMBOLS: "YES"
           STRIP_STYLE: non-global
           COPY_PHASE_STRIP: "YES"
+  {clean_name}UITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [UITests]
+    dependencies:
+      - target: {clean_name}
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: {clean_bundle}.uitests
+        TEST_TARGET_NAME: {clean_name}
+schemes:
+  {clean_name}:
+    build:
+      targets:
+        {clean_name}: all
+        {clean_name}UITests: [test]
+    test:
+      targets: [{clean_name}UITests]
 """,
         )
         _put("ios/Sources/Assets.xcassets/Contents.json", json.dumps({"info": {"author": "xcode", "version": 1}}, indent=2) + "\n")
@@ -4198,10 +4227,15 @@ android {{
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }}
     buildFeatures {{ compose = true }}
     composeOptions {{ kotlinCompilerExtensionVersion = "1.5.14" }}
     kotlinOptions {{ jvmTarget = "17" }}
+    compileOptions {{
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }}
 }}
 
 dependencies {{
@@ -4212,6 +4246,11 @@ dependencies {{
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
+    androidTestImplementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }}
 """,
         )
@@ -4488,6 +4527,8 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^4.0.0
+  integration_test:
+    sdk: flutter
 
 flutter:
   uses-material-design: true
@@ -9978,6 +10019,206 @@ def github_screenshots(req: GitHubRunLogsRequest):
     except Exception:
         raise HTTPException(502, "تعذّر تحميل لقطة المحاكي أو التحقق منها.") from None
     return {"screenshots": result}
+
+
+_UI_SWIFT_TEST = """import XCTest
+
+final class FlowTests: XCTestCase {
+    func testAddAndNavigate() {
+        let app = XCUIApplication()
+        app.launch()
+        let field = app.textFields["عنصر جديد"]
+        XCTAssertTrue(field.waitForExistence(timeout: 15))
+        field.tap()
+        field.typeText("UITest item")
+        app.buttons["إضافة"].tap()
+        XCTAssertTrue(app.staticTexts["UITest item"].waitForExistence(timeout: 5))
+        app.tabBars.buttons["Workspace"].tap()
+        XCTAssertTrue(app.navigationBars["Workspace"].waitForExistence(timeout: 5))
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertTrue(app.switches["الوضع الليلي"].waitForExistence(timeout: 5))
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}
+"""
+
+_UI_ANDROID_TEST = """package __PACKAGE__
+
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.test.espresso.Espresso
+import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.isRoot
+import org.junit.Rule
+import org.junit.Test
+
+class FlowTest {
+    @get:Rule val rule = createAndroidComposeRule<MainActivity>()
+
+    @Test fun addAndNavigate() {
+        Espresso.onView(isRoot()).check(matches(isDisplayed()))
+        rule.onNode(hasSetTextAction()).performTextInput("UITest item")
+        rule.onNodeWithText("Add").performClick()
+        rule.onNodeWithText("UITest item").assertIsDisplayed()
+        rule.onNodeWithText("Workspace").performClick()
+        rule.onNodeWithText("Items: 3 | Done: 1").assertIsDisplayed()
+        rule.onNodeWithText("Settings").performClick()
+        rule.onNodeWithText("Dark Mode").assertIsDisplayed()
+    }
+}
+"""
+
+_UI_FLUTTER_TEST = """import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+import '../lib/main.dart' as app;
+
+void main() {
+  IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('Add item and navigate tabs', (tester) async {
+    app.main();
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'UITest item');
+    await tester.tap(find.text('Add'));
+    await tester.pumpAndSettle();
+    expect(find.text('UITest item'), findsOneWidget);
+    await tester.tap(find.text('Workspace'));
+    await tester.pumpAndSettle();
+    expect(find.text('Items: 3'), findsOneWidget);
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    expect(find.text('Dark Mode'), findsOneWidget);
+  });
+}
+"""
+
+
+def _ui_test_workflow(framework: str, name: str, setup: str) -> str:
+    runner = "macos-15" if framework == "ios" else "ubuntu-latest"
+    header = f"""name: UI Test {framework} - {name}
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    timeout-minutes: 45
+    runs-on: {runner}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+"""
+    if framework == "ios":
+        run = r"""      - name: Run XCUITest
+        run: |
+          set -euo pipefail
+          mkdir -p ui-report
+          device="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,v in json.load(sys.stdin)["devices"].items() if ".iOS-" in k for d in v if d["name"].startswith("iPhone")))')"
+          xcrun simctl bootstatus "$device" -b
+          code=0
+          xcodebuild -project ios/__NAME__.xcodeproj -scheme __NAME__ -configuration Debug \
+            -sdk iphonesimulator -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/derived" \
+            -resultBundlePath "$RUNNER_TEMP/results.xcresult" \
+            SUPPORTED_PLATFORMS=iphonesimulator CODE_SIGNING_ALLOWED=NO test || code=$?
+          printf '{"exit_code":%d}\n' "$code" > ui-report/report.json
+          # Capture the simulator after testing, even after a failed assertion.
+          xcrun simctl io "$device" screenshot ui-report/screen.png || true
+          exit "$code"
+""".replace("__NAME__", name)
+    else:
+        command = ("flutter test integration_test/flow_test.dart -d emulator-5554" if framework == "flutter"
+                   else "gradle -p android connectedDebugAndroidTest --no-daemon")
+        run = """      - name: Prepare UI test command
+        run: |
+          set -euo pipefail
+          mkdir -p ui-report
+          cat > "$RUNNER_TEMP/ui-test.sh" <<'SCRIPT'
+          set -euo pipefail
+          code=0
+          __COMMAND__ || code=$?
+          printf '{"exit_code":%d}\\n' "$code" > ui-report/report.json
+          adb exec-out screencap -p > ui-report/screen.png || rm -f ui-report/screen.png
+          if [ ! -s ui-report/screen.png ]; then rm -f ui-report/screen.png; fi
+          exit "$code"
+          SCRIPT
+      - name: Allow hardware acceleration
+        run: |
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: __API__
+          arch: x86_64
+          disable-animations: true
+          script: bash "$RUNNER_TEMP/ui-test.sh"
+""".replace("__COMMAND__", command).replace("__API__", "36" if framework == "flutter" else "34")
+    return header + setup + run + f"""      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: colabdeck-ui-{framework}
+          path: ui-report/
+          retention-days: 7
+          if-no-files-found: warn
+"""
+
+
+def _ui_test_result(raw: bytes, framework: str) -> Dict[str, Any]:
+    limit = 8 * 1024**2
+    if len(raw) > limit:
+        raise ValueError("Oversized UI test artifact")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        names = archive.namelist()
+        if len(names) != len(set(names)) or not set(names) <= {"report.json", "screen.png"}:
+            raise ValueError("Unexpected UI test files")
+        if "report.json" not in names or archive.getinfo("report.json").file_size > 4096:
+            raise ValueError("Missing test report")
+        report = json.loads(archive.read("report.json"))
+        code = report.get("exit_code") if isinstance(report, dict) else None
+        if type(code) is not int or not 0 <= code <= 255:
+            raise ValueError("Invalid exit status")
+        picture = None
+        if "screen.png" in names:
+            if archive.getinfo("screen.png").file_size > limit:
+                raise ValueError("Oversized UI screenshot")
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as single:
+                single.writestr("screen.png", archive.read("screen.png"))
+            picture = _screen_png(buf.getvalue())
+    return {"framework": framework, "exit_code": code, "status": "passed" if code == 0 else "failed",
+            "png_base64": picture}
+
+
+@app.post("/api/github/ui-tests", dependencies=[Depends(verify_token)])
+def github_ui_tests(req: GitHubRunLogsRequest):
+    if any(not GH_NAME_RE.fullmatch(v) or v in (".", "..") for v in (req.owner, req.repo)):
+        raise HTTPException(422, "Invalid repository")
+    prefix = f"/repos/{req.owner}/{req.repo}/actions"
+    results = []
+    try:
+        status, listing = _github_api_request("GET", f"{prefix}/runs/{req.run_id}/artifacts?per_page=100",
+                                               req.github_token)
+        if status != 200 or not isinstance(listing, dict):
+            raise HTTPException(502, "تعذّر جلب نتائج الاختبارات.")
+        opener = urllib.request.build_opener(_GitHubLogRedirectHandler())
+        for framework in ("ios", "android", "flutter"):
+            item = next((art for art in listing.get("artifacts", [])
+                         if art.get("name") == f"colabdeck-ui-{framework}" and not art.get("expired")), None)
+            if not item:
+                continue
+            url = f"https://api.github.com{prefix}/artifacts/{int(item['id'])}/zip"
+            request = urllib.request.Request(url, headers={"Authorization": f"Bearer {req.github_token}",
+                                                           "Accept": "application/vnd.github+json"})
+            with opener.open(request, timeout=25) as stream:
+                results.append(_ui_test_result(stream.read(8 * 1024**2 + 1), framework))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(502, "تعذّر قراءة تقرير اختبار الواجهة.") from None
+    return {"results": results}
 
 
 class LocalBuildRequest(BaseModel):

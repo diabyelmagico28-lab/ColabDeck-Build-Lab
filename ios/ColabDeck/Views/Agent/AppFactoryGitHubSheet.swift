@@ -45,6 +45,9 @@ struct AppFactoryGitHubSheet: View {
     @State private var livePreview: WebBuildPreview?
     @State private var simulatorShots: SimulatorScreenshots?
     @State private var screenshotRun: Int?
+    @State private var uiTestResult: AppUITestResults?
+    @State private var uiTestRun: Int?
+    @State private var uiTestTitle = ""
     @State private var screenshotTitle = ""
     @State private var snapshots: [AppSnapshotItem] = []
     @State private var snapshotStatusMessage: String?
@@ -122,6 +125,7 @@ struct AppFactoryGitHubSheet: View {
                     pinnedAPI = session.routedClient(for: .agent) ?? session.client
                 }
             }
+            .sheet(item: $uiTestResult) { result in uiTestGallery(result) }
             .sheet(item: $simulatorShots) { result in screenshotGallery(result) }
             .sheet(item: $livePreview) { preview in
                 NavigationStack {
@@ -599,6 +603,18 @@ struct AppFactoryGitHubSheet: View {
                                         .font(.caption.weight(.semibold))
                                 }
                             }
+                            if run.status == "completed" && run.name.hasPrefix("UI Test ") {
+                                Button {
+                                    Task { await loadUITestResults(run, repo: repo) }
+                                } label: {
+                                    if uiTestRun == run.id {
+                                        ProgressView()
+                                    } else {
+                                        Label("نتائج اختبارات الواجهة #\(run.id)", systemImage: "checklist")
+                                    }
+                                }
+                                .disabled(uiTestRun != nil)
+                            }
                             if run.status == "completed" && run.name.hasPrefix("Screenshot ") {
                                 Button {
                                     Task { await loadScreenshots(run, repo: repo) }
@@ -786,6 +802,54 @@ struct AppFactoryGitHubSheet: View {
             livePreview = WebBuildPreview(url: url, cookie: cookie)
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func loadUITestResults(_ run: GitHubRunItem, repo: GitHubRepoItem) async {
+        let parts = repo.fullName.split(separator: "/").map(String.init)
+        guard let api = factoryAPI, parts.count == 2, uiTestRun == nil else { return }
+        errorMessage = nil
+        uiTestRun = run.id
+        defer { uiTestRun = nil }
+        do {
+            let result = try await api.uiTestResults(owner: parts[0], repo: parts[1], runID: run.id,
+                                                    githubToken: session.githubToken)
+            if result.results.isEmpty {
+                errorMessage = "لا يوجد تقرير اختبار. راجع خطوات التشغيل أو انتهاء صلاحية الملفات."
+            } else {
+                uiTestTitle = "\(repo.fullName) #\(run.id)"
+                uiTestResult = result
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func uiTestGallery(_ report: AppUITestResults) -> some View {
+        NavigationStack {
+            List(report.results) { result in
+                Section {
+                    Label(result.status == "passed" ? "نجح تشغيل الاختبار" : "فشل تشغيل الاختبار",
+                          systemImage: result.status == "passed" ? "checkmark.circle" : "xmark.circle")
+                        .foregroundStyle(result.status == "passed" ? Color.green : Color.red)
+                    Text("Exit code: \(result.exitCode)").font(.caption.monospaced())
+                    if let encoded = result.pngBase64,
+                       let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
+                        Text("لقطة المحاكي بعد الاختبار").font(.caption)
+                        Image(uiImage: image).resizable().scaledToFit()
+                    }
+                } header: {
+                    Text(result.framework == "ios" ? "XCUITest" : result.framework == "android" ? "Espresso / Compose" : "Flutter integration_test")
+                }
+            }
+            .navigationTitle(uiTestTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("إغلاق") { uiTestResult = nil }
+                }
+            }
         }
     }
 

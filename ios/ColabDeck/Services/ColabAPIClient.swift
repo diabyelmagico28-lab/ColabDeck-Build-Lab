@@ -925,6 +925,20 @@ final class ColabAPIClient {
         return try JSONDecoder().decode(SimulatorScreenshots.self, from: data)
     }
 
+    func uiTestResults(owner: String, repo: String, runID: Int, githubToken: String) async throws -> AppUITestResults {
+        struct Payload: Encodable {
+            let owner: String
+            let repo: String
+            let run_id: Int
+            let github_token: String
+        }
+        let body = try JSONEncoder().encode(Payload(owner: owner, repo: repo, run_id: runID, github_token: githubToken))
+        let request = try makeRequest(path: "/api/github/ui-tests", method: "POST", body: body, timeoutInterval: 100)
+        let (data, response) = try await session.data(for: request)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(AppUITestResults.self, from: data)
+    }
+
     func startLocalBuild(_ payload: LocalBuildRequest) async throws -> LocalBuildJob {
         let request = try makeRequest(path: "/api/app/build", method: "POST",
                                       body: JSONEncoder().encode(payload), timeoutInterval: 30)

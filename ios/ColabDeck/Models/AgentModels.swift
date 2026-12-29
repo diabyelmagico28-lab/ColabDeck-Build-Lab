@@ -1075,3 +1075,22 @@ struct SimulatorScreenshots: Decodable, Identifiable {
     let screenshots: [Shot]
     var id: String { screenshots.map(\.platform).joined(separator: "-") }
 }
+
+struct AppUITestResults: Decodable, Identifiable {
+    struct Result: Decodable, Identifiable {
+        let framework: String
+        let status: String
+        let exitCode: Int
+        let pngBase64: String?
+        var id: String { framework }
+
+        enum CodingKeys: String, CodingKey {
+            case framework, status
+            case exitCode = "exit_code"
+            case pngBase64 = "png_base64"
+        }
+    }
+
+    let results: [Result]
+    var id: String { results.map(\.framework).joined(separator: "-") }
+}
