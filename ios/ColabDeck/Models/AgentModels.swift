@@ -628,6 +628,51 @@ struct AppInspectMetadata: Codable {
     }
 }
 
+struct ScreenshotDesignSpec: Codable {
+    let title: String
+    let subtitle: String
+    let background: String
+    let accent: String
+    let foreground: String
+    let items: [String]
+    let layout: String
+}
+
+struct StoreMetadataDraft: Codable {
+    var description_en = ""
+    var description_ar = ""
+    var keywords_en = ""
+    var keywords_ar = ""
+}
+
+struct StoreKitResult: Decodable {
+    struct PermissionFile: Decodable {
+        let file: String
+        let keys: [String]
+    }
+    let status: String
+    let output_dir: String
+    let files: [String]
+    let permissions: [PermissionFile]
+}
+
+struct ArtifactSizeReport: Codable {
+    struct Entry: Codable {
+        let path: String
+        let bytes: Int
+        let compressed_bytes: Int
+    }
+    let archive_bytes: Int
+    let uncompressed_bytes: Int
+    let largest_entries: [Entry]
+}
+
+struct MobSFResult: Codable {
+    let status: String
+    let security_score: Double?
+}
+
+
 struct AppInspectResponse: Codable {
     let fileName: String
     let platform: String
@@ -639,6 +684,8 @@ struct AppInspectResponse: Codable {
     let checks: [String]
     let metadata: AppInspectMetadata
     let summary: String
+    let sizeReport: ArtifactSizeReport?
+    let mobsf: MobSFResult?
 
     enum CodingKeys: String, CodingKey {
         case fileName = "file_name"
@@ -650,6 +697,8 @@ struct AppInspectResponse: Codable {
         case warnings
         case checks
         case metadata
+        case sizeReport = "size_report"
+        case mobsf
         case summary
     }
 }

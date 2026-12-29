@@ -74,3 +74,20 @@ python3 -m unittest discover -s colab/tests -v
 - مثال للحساب: ١٢٠٠ مشاهدة خلال ٢٤ ساعة تعني متوسط ٥٠ في الساعة منذ النشر. لو وسيط معدلات عينة القناة ٢٥ فالمضاعف ٢. ليست هذه قراءة مباشرة للساعة الأخيرة. الأعمار وأطوال الفيديوهات المختلفة تؤثر على المقارنة.
 - اختر نوع التحليل وأضف الملخص للمسودة. راجع النص الخارجي وعطّل أدوات التنفيذ والملفات عند تحليل بيانات غير موثوقة. الإرسال اليدوي يشارك المسودة مع خادم النموذج المتصل. لا يحصل النموذج على مفتاح البحث.
 - لا تشمل النسخة الحالية إحصاءات المالك الخاصة أو التنبيهات التلقائية. للتحقق جرّب مفتاحًا غير صالح، وقناة غير موجودة، ثم بحثًا صالحًا وتأكد من بقاء نص المسودة السابق وعدم إرسالها تلقائيًا.
+
+## App Factory — Screenshot-to-App / Store Kit (Phase 6)
+
+- Select an owned PNG/JPEG screenshot or Figma image export and a vision-capable Gemini model.
+  The iOS app sends the image to Google only on explicit analysis; the API key remains in Keychain.
+  Review the visual specification, then generate a fresh project. The native/Flutter Design tab
+  is a bounded list/grid approximation, not a pixel-perfect reproduction or generated business logic.
+- Prepare Arabic and English descriptions and keywords manually or request a Gemini draft.
+  Store Kit writes a separate workspace folder with metadata, permission inventory, a draft
+  PrivacyInfo.xcprivacy, review notes, and optional resized store screenshots from the supplied image.
+  Review SDKs, collected data, required-reason APIs, merged Android permissions, and current store
+  requirements before installing the manifest or submitting any listing.
+- Artifact inspection shows compressed archive size, expanded entry total and largest entries.
+  Optional MobSF static analysis targets a self-hosted instance at 127.0.0.1:8000 on the server.
+  Configure COLABDECK_MOBSF_API_KEY as a private environment variable before starting the server;
+  do not expose the MobSF instance publicly. No instance is started automatically, and no artifact
+  is sent unless MobSF is selected. The UI shows scan status and the returned security score if present.

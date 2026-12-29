@@ -149,6 +149,7 @@ pkg_map = [
     ("PIL", "pillow"),
     ("numpy", "numpy"),
     ("requests", "requests"),
+    ("httpx", "httpx"),
     ("qrcode", "qrcode[pil]"),
 ]
 if install_video_25d_deps:

@@ -854,7 +854,8 @@ final class ColabAPIClient {
         description: String? = nil,
         primaryLanguage: String = "ar",
         template: String = "tabs_mvvm",
-        accentColor: String = "#06B6D4"
+        accentColor: String = "#06B6D4",
+        design: ScreenshotDesignSpec? = nil
     ) async throws -> AppScaffoldResponse {
         struct Payload: Encodable {
             let platform: String
@@ -865,6 +866,7 @@ final class ColabAPIClient {
             let primary_language: String
             let template: String
             let accent_color: String
+            let design: ScreenshotDesignSpec?
         }
         let body = try JSONEncoder().encode(
             Payload(
@@ -875,14 +877,38 @@ final class ColabAPIClient {
                 description: description,
                 primary_language: primaryLanguage,
                 template: template,
-                accent_color: accentColor
+                accent_color: accentColor,
+                design: design
             )
         )
-        let req = try makeRequest(path: "/api/app/scaffold", method: "POST", body: body, timeoutInterval: 30)
+        let req = try makeRequest(path: design == nil ? "/api/app/scaffold" : "/api/app/screenshot-design", method: "POST", body: body, timeoutInterval: 30)
         let (data, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: data)
         return try JSONDecoder().decode(AppScaffoldResponse.self, from: data)
     }
+
+    func prepareStoreKit(subdir: String, appName: String, metadata: StoreMetadataDraft,
+                         screenshot: Data?) async throws -> StoreKitResult {
+        struct Payload: Encodable {
+            let subdir: String
+            let app_name: String
+            let description_en: String
+            let description_ar: String
+            let keywords_en: String
+            let keywords_ar: String
+            let screenshot_b64: String?
+        }
+        let body = try JSONEncoder().encode(Payload(
+            subdir: subdir, app_name: appName,
+            description_en: metadata.description_en, description_ar: metadata.description_ar,
+            keywords_en: metadata.keywords_en, keywords_ar: metadata.keywords_ar,
+            screenshot_b64: screenshot?.base64EncodedString()))
+        let request = try makeRequest(path: "/api/app/store-kit", method: "POST", body: body, timeoutInterval: 60)
+        let (data, response) = try await session.data(for: request)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(StoreKitResult.self, from: data)
+    }
+
 
     func verifyAppProject(subdir: String? = nil) async throws -> AppVerifyResponse {
         struct Payload: Encodable { let subdir: String? }
@@ -1015,21 +1041,24 @@ final class ColabAPIClient {
     func inspectMobileArtifact(
         fileName: String? = nil,
         data: Data? = nil,
-        workspacePath: String? = nil
+        workspacePath: String? = nil,
+        runMobSF: Bool = false
     ) async throws -> AppInspectResponse {
         struct Payload: Encodable {
             let file_name: String?
             let data_b64: String?
             let workspace_path: String?
+            let run_mobsf: Bool
         }
         let body = try JSONEncoder().encode(
             Payload(
                 file_name: fileName,
                 data_b64: data?.base64EncodedString(),
-                workspace_path: workspacePath
+                workspace_path: workspacePath,
+                run_mobsf: runMobSF
             )
         )
-        let req = try makeRequest(path: "/api/app/inspect", method: "POST", body: body, timeoutInterval: 90)
+        let req = try makeRequest(path: "/api/app/inspect", method: "POST", body: body, timeoutInterval: runMobSF ? 600 : 90)
         let (respData, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: respData)
         return try JSONDecoder().decode(AppInspectResponse.self, from: respData)

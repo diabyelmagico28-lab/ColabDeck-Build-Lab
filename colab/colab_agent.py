@@ -1038,6 +1038,32 @@ class AppScaffoldRequest(BaseModel):
     accent_color: str = Field(default="#06B6D4", pattern=r"^#[0-9A-Fa-f]{6}$")
 
 
+class ScreenshotDesign(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    subtitle: str = Field(max_length=240)
+    background: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+    accent: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+    foreground: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+    items: List[str] = Field(min_length=1, max_length=12)
+    layout: Literal["list", "grid"] = "list"
+
+
+class ScreenshotAppRequest(AppScaffoldRequest):
+    subdir: str = Field(min_length=1, max_length=200)
+    design: ScreenshotDesign
+
+
+class StoreKitRequest(BaseModel):
+    subdir: str = Field(min_length=1, max_length=200)
+    app_name: str = Field(min_length=1, max_length=60)
+    description_en: str = Field(min_length=1, max_length=4000)
+    description_ar: str = Field(min_length=1, max_length=4000)
+    keywords_en: str = Field(max_length=100)
+    keywords_ar: str = Field(max_length=100)
+    screenshot_b64: Optional[str] = Field(default=None, max_length=12_000_000)
+
+
+
 class AppVerifyRequest(BaseModel):
     subdir: Optional[str] = None
 
@@ -1082,6 +1108,7 @@ class AppInspectRequest(BaseModel):
     file_name: Optional[str] = Field(default=None, max_length=200)
     data_b64: Optional[str] = Field(default=None, max_length=140_000_000)
     workspace_path: Optional[str] = Field(default=None, max_length=300)
+    run_mobsf: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -4806,6 +4833,199 @@ jobs:
             "ملف IPA يُبنى عبر GitHub Actions (macOS)، وملفات APK/AAB عبر Gradle أو Flutter."
         ),
     }
+
+
+def _design_sources(req: ScreenshotAppRequest, result: Dict[str, Any]) -> None:
+    """Render a bounded declarative design, not model-generated executable code."""
+    d = req.design
+    root = result["subdir"]
+
+    def put(path: str, value: str) -> None:
+        target = _safe_workspace_path(f"{root}/{path}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(value, encoding="utf-8")
+        name = f"{root}/{path}"
+        if name not in result["files_created"]:
+            result["files_created"].append(name)
+
+    def integrate(path: str, before: str, after: str) -> None:
+        text = _safe_workspace_path(f"{root}/{path}").read_text(encoding="utf-8")
+        if text.count(before) != 1:
+            raise ValueError("Unexpected scaffold structure.")
+        put(path, text.replace(before, after, 1))
+
+    def swift_color(value: str) -> str:
+        return "Color(red: %.6f, green: %.6f, blue: %.6f)" % tuple(
+            int(value[i:i+2], 16) / 255 for i in (1, 3, 5))
+
+    sw = lambda value: '"' + _swift_escape(value) + '"'
+    kt = lambda value: '"' + _kotlin_escape(value) + '"'
+    dart = lambda value: json.dumps(value, ensure_ascii=False).replace("$", r"\$")
+    columns = 2 if d.layout == "grid" else 1
+    if req.platform in ("both", "ios_ipa"):
+        put("ios/Sources/Views/ScreenshotDesign.swift", f"""import SwiftUI
+
+struct ScreenshotDesign: View {{
+    private let items = [{", ".join(map(sw, d.items))}]
+    var body: some View {{
+        ScrollView {{
+            VStack(alignment: .leading, spacing: 16) {{
+                Text({sw(d.title)}).font(.largeTitle.bold())
+                Text({sw(d.subtitle)})
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: {columns}), spacing: 12) {{
+                    ForEach(items.indices, id: \\.self) {{ index in
+                        Text(items[index]).padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                            .background({swift_color(d.accent)}, in: RoundedRectangle(cornerRadius: 16))
+                    }}
+                }}
+            }}.padding(20)
+        }}
+        .foregroundStyle({swift_color(d.foreground)})
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background({swift_color(d.background)})
+    }}
+}}
+""")
+        integrate("ios/Sources/ContentView.swift", '.tabItem { Label("Settings", systemImage: "gearshape.fill") }',
+                  '.tabItem { Label("Settings", systemImage: "gearshape.fill") }\n            ScreenshotDesign().tabItem { Label("Design", systemImage: "paintpalette") }')
+    if req.platform in ("both", "android_apk"):
+        pkg = req.bundle_id.strip()
+        directory = "android/app/src/main/java/" + pkg.replace(".", "/")
+        put(directory + "/ScreenshotDesign.kt", f"""package {pkg}
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+
+@Composable
+fun ScreenshotDesign() {{
+    val labels = listOf({", ".join(map(kt, d.items))})
+    Column(Modifier.fillMaxSize().background(Color(0xFF{d.background[1:]})).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)) {{
+        Text({kt(d.title)}, color = Color(0xFF{d.foreground[1:]}), style = MaterialTheme.typography.headlineLarge)
+        Text({kt(d.subtitle)}, color = Color(0xFF{d.foreground[1:]}))
+        LazyVerticalGrid(columns = GridCells.Fixed({columns}), verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {{
+            items(labels) {{ label ->
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF{d.accent[1:]}))) {{
+                    Text(label, color = Color(0xFF{d.foreground[1:]}), modifier = Modifier.padding(16.dp))
+                }}
+            }}
+        }}
+    }}
+}}
+""")
+        main = directory + "/MainActivity.kt"
+        integrate(main, 'listOf("Home", "Workspace", "Settings")', 'listOf("Home", "Workspace", "Settings", "Design")')
+        integrate(main, "when (vm.selectedTab) {", "when (vm.selectedTab) {\n                            3 -> ScreenshotDesign()")
+    if req.platform == "flutter":
+        put("lib/screens/screenshot_design.dart", f"""import 'package:flutter/material.dart';
+
+class ScreenshotDesign extends StatelessWidget {{
+  const ScreenshotDesign({{super.key}});
+  @override
+  Widget build(BuildContext context) {{
+    return ColoredBox(
+      color: const Color(0xFF{d.background[1:]}),
+      child: ListView(padding: const EdgeInsets.all(20), children: [
+        Text({dart(d.title)}, style: const TextStyle(fontSize: 32, fontWeight: FontWeight.bold, color: Color(0xFF{d.foreground[1:]}))),
+        Text({dart(d.subtitle)}, style: const TextStyle(color: Color(0xFF{d.foreground[1:]}))),
+        const SizedBox(height: 16),
+        GridView.count(shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
+          crossAxisCount: {columns}, mainAxisSpacing: 12, crossAxisSpacing: 12, childAspectRatio: 2.8,
+          children: [for (final label in <String>[{", ".join(map(dart, d.items))}])
+            Card(color: const Color(0xFF{d.accent[1:]}), child: Padding(padding: const EdgeInsets.all(16),
+              child: Text(label, style: const TextStyle(color: Color(0xFF{d.foreground[1:]})))))],
+        ),
+      ]),
+    );
+  }}
+}}
+""")
+        main = "lib/screens/home_screen.dart"
+        integrate(main, "import '../models/app_item.dart';", "import '../models/app_item.dart';\nimport 'screenshot_design.dart';")
+        integrate(main, "child: _tab == 0", "child: _tab == 3 ? const ScreenshotDesign() : _tab == 0")
+        integrate(main, "NavigationDestination(icon: Icon(Icons.settings), label: 'Settings'),",
+                  "NavigationDestination(icon: Icon(Icons.settings), label: 'Settings'),\n              NavigationDestination(icon: Icon(Icons.palette), label: 'Design'),")
+
+
+def _store_privacy_manifest() -> bytes:
+    import plistlib
+    return plistlib.dumps({"NSPrivacyTracking": False, "NSPrivacyTrackingDomains": [],
+                           "NSPrivacyCollectedDataTypes": [], "NSPrivacyAccessedAPITypes": []})
+
+
+def _store_kit(req: StoreKitRequest) -> Dict[str, Any]:
+    import plistlib
+    import xml.etree.ElementTree as ET
+    import yaml
+    root = _safe_workspace_path(req.subdir)
+    if root == WORKSPACE_DIR.resolve() or not root.is_dir():
+        raise ValueError("Select an existing project directory.")
+    permissions = []
+    for name in ("Info.plist", "AndroidManifest.xml", "PrivacyInfo.xcprivacy", "project.yml"):
+        for file in root.rglob(name):
+            if any(part in _SNAPSHOT_SKIP_PARTS for part in file.relative_to(root).parts):
+                continue
+            if len(permissions) >= 100 or not file.is_file():
+                continue
+            if root not in file.resolve().parents or file.stat().st_size > 1_000_000:
+                continue
+            relative = file.relative_to(root).as_posix()
+            try:
+                if name == "AndroidManifest.xml":
+                    xml = ET.fromstring(file.read_bytes())
+                    values = [node.get("{http://schemas.android.com/apk/res/android}name", "")
+                              for node in xml if node.tag.startswith("uses-permission")]
+                else:
+                    if name == "project.yml":
+                        document = yaml.safe_load(file.read_text(encoding="utf-8")) or {}
+                        obj = {}
+                        for target in (document.get("targets") or {}).values():
+                            obj.update((target.get("info") or {}).get("properties") or {})
+                    else:
+                        obj = plistlib.loads(file.read_bytes())
+                    values = sorted(k for k in obj if k.endswith("UsageDescription") or k in
+                                    ("NSAppTransportSecurity", "NSPrivacyTracking", "NSPrivacyCollectedDataTypes",
+                                     "NSPrivacyAccessedAPITypes", "NSPrivacyTrackingDomains"))
+                permissions.append({"file": relative, "keys": values})
+            except (ValueError, TypeError, AttributeError, ET.ParseError, plistlib.InvalidFileException, yaml.YAMLError):
+                permissions.append({"file": relative, "keys": ["INVALID: manual review required"]})
+    image = None
+    if req.screenshot_b64:
+        try:
+            raw = base64.b64decode(req.screenshot_b64, validate=True)
+            with Image.open(io.BytesIO(raw)) as source:
+                if source.format not in ("PNG", "JPEG") or source.width * source.height > 20_000_000:
+                    raise ValueError("Only PNG/JPEG up to 20 megapixels.")
+                image = ImageOps.exif_transpose(source).convert("RGB")
+        except (ValueError, OSError, Image.DecompressionBombError) as exc:
+            raise ValueError("Invalid screenshot; use PNG/JPEG up to 20 megapixels.") from exc
+    output = "store-kits/" + uuid.uuid4().hex
+    dest = _safe_workspace_path(output)
+    dest.mkdir(parents=True, exist_ok=False, mode=0o700)
+    metadata = {"status": "draft", "app_name": req.app_name,
+                "en": {"description": req.description_en, "keywords": req.keywords_en},
+                "ar": {"description": req.description_ar, "keywords": req.keywords_ar}}
+    _atomic_json(dest / "metadata.json", metadata)
+    _atomic_json(dest / "permission-review.json", {"status": "manual_review_required", "files": permissions})
+    (dest / "PrivacyInfo.xcprivacy").write_bytes(_store_privacy_manifest())
+    (dest / "REVIEW.txt").write_text(
+        "DRAFT ONLY. Verify actual data collection, tracking, SDK and required-reason APIs before "
+        "adding this manifest to an iOS target. Review merged Android permissions and store privacy answers. "
+        "Screenshots are resized supplied images, not verified simulator captures. Confirm dimensions and "
+        "content for your current store listing. No upload is performed.\n", encoding="utf-8")
+    if image is not None:
+        for filename, size in (("iphone-1290x2796.png", (1290, 2796)), ("android-1080x1920.png", (1080, 1920))):
+            ImageOps.pad(image, size, color="black").save(dest / filename, "PNG")
+    return {"status": "draft", "output_dir": output, "files": sorted(p.name for p in dest.iterdir()),
+            "permissions": permissions}
+
 
 
 def _verify_app_project(subdir: Optional[str] = None) -> Dict[str, Any]:
@@ -9808,6 +10028,39 @@ def app_scaffold_endpoint(req: AppScaffoldRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/app/screenshot-design", dependencies=[Depends(verify_token)])
+def screenshot_app_endpoint(req: ScreenshotAppRequest) -> Dict[str, Any]:
+    try:
+        if any(not item.strip() or len(item) > 120 for item in req.design.items):
+            raise ValueError("Design items must contain 1–120 characters.")
+        if any(any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in value)
+               for value in [req.design.title, req.design.subtitle, *req.design.items]):
+            raise ValueError("Design text must be single-line printable text.")
+        root = _safe_workspace_path(req.subdir)
+        if root == WORKSPACE_DIR.resolve() or root.exists():
+            raise ValueError("Screenshot-to-app requires a fresh project directory.")
+        if not BUNDLE_ID_RE.fullmatch(req.bundle_id.strip()):
+            raise ValueError("Invalid bundle_id.")
+        try:
+            root.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as exc:
+            raise ValueError("Screenshot-to-app requires a fresh project directory.") from exc
+        result = _scaffold_app_project(**req.model_dump(exclude={"design"}))
+        _design_sources(req, result)
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/app/store-kit", dependencies=[Depends(verify_token)])
+def store_kit_endpoint(req: StoreKitRequest) -> Dict[str, Any]:
+    try:
+        return _store_kit(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+
 @app.post("/api/app/verify", dependencies=[Depends(verify_token)])
 def app_verify_endpoint(req: AppVerifyRequest) -> Dict[str, Any]:
     try:
@@ -10693,6 +10946,56 @@ def autoheal_reject(req: AutoHealReview):
     return _heal_decide(req, False)
 
 
+def _artifact_size_report(raw: bytes) -> Dict[str, Any]:
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = [info for info in archive.infolist() if not info.is_dir()]
+        largest = sorted(entries, key=lambda i: i.file_size, reverse=True)[:10]
+        return {"archive_bytes": len(raw), "uncompressed_bytes": sum(i.file_size for i in entries),
+                "largest_entries": [{"path": i.filename, "bytes": i.file_size,
+                                     "compressed_bytes": i.compress_size} for i in largest]}
+
+
+def _mobsf_report(raw: bytes, file_name: str) -> Dict[str, Any]:
+    """Opt-in local MobSF only. Never return raw reports, credentials or provider errors."""
+    key = os.environ.get("COLABDECK_MOBSF_API_KEY")
+    if not key:
+        return {"status": "not_configured"}
+    import httpx
+    try:
+        with httpx.Client(base_url="http://127.0.0.1:8000/api/v1/", trust_env=False,
+                          follow_redirects=False, timeout=180,
+                          headers={"Authorization": key}) as client:
+            upload = client.post("upload", files={"file": (Path(file_name).name, raw)})
+            upload.raise_for_status()
+            digest = upload.json().get("hash", "")
+            if not re.fullmatch(r"[a-f0-9]{32}", digest):
+                return {"status": "failed"}
+            scan = client.post("scan", data={"hash": digest})
+            scan.raise_for_status()
+            if scan.json().get("error"):
+                return {"status": "failed"}
+            report = client.post("report_json", data={"hash": digest})
+            report.raise_for_status()
+            data = report.json()
+            if not isinstance(data, dict) or data.get("error") or not data.get("file_name"):
+                return {"status": "failed"}
+            score = data.get("security_score")
+            return {"status": "completed", "security_score": score if type(score) in (int, float) else None}
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return {"status": "failed"}
+
+
+def _inspect_store_artifact(raw: bytes, file_name: str, run_mobsf: bool) -> Dict[str, Any]:
+    result = _inspect_mobile_artifact(raw, file_name)
+    result["size_report"] = _artifact_size_report(raw)
+    if run_mobsf and any(issue.startswith("Unsafe archive path") for issue in result["issues"]):
+        result["mobsf"] = {"status": "unsafe_archive"}
+    else:
+        result["mobsf"] = _mobsf_report(raw, file_name) if run_mobsf else {"status": "not_requested"}
+    return result
+
+
+
 @app.post("/api/app/inspect", dependencies=[Depends(verify_token)])
 def app_inspect_endpoint(req: AppInspectRequest) -> Dict[str, Any]:
     try:
@@ -10700,14 +11003,14 @@ def app_inspect_endpoint(req: AppInspectRequest) -> Dict[str, Any]:
             target = _safe_workspace_path(req.workspace_path.strip())
             if not target.is_file():
                 raise ValueError(f"Artifact not found: {req.workspace_path.strip()}")
-            return _inspect_mobile_artifact(target.read_bytes(), target.name)
+            return _inspect_store_artifact(target.read_bytes(), target.name, req.run_mobsf)
         if not req.data_b64 or not req.file_name:
             raise ValueError("Provide either workspace_path or both file_name and data_b64.")
         try:
             raw = base64.b64decode(req.data_b64, validate=True)
         except Exception as exc:
             raise ValueError("Invalid base64 archive payload.") from exc
-        return _inspect_mobile_artifact(raw, Path(req.file_name).name)
+        return _inspect_store_artifact(raw, Path(req.file_name).name, req.run_mobsf)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
