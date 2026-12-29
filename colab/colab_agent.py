@@ -6865,8 +6865,10 @@ def _agent_provider_call(run_id, model, messages):
              "reserved_tokens": reservation}, result_usage=usage)
         if _is_agent_paused(run_id) or _is_agent_cancelled(run_id):
             return ""
-        if not ok or not reply.strip():
-            raise AgentInferenceInterrupted("Gemini request not approved or no complete reply received.")
+        if not ok:
+            raise RuntimeError("Gemini request not approved.")
+        if not reply.strip():
+            raise AgentInferenceInterrupted("No complete Gemini reply received.")
         answer = reply.strip()
     _settle_agent_tokens(run_id, reservation, usage)
     if usage.get("truncated"):
