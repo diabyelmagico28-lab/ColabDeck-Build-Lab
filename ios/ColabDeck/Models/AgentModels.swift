@@ -318,6 +318,12 @@ struct AgentRunResponse: Identifiable, Codable {
     let mode: String
     let goal: String
     let model: String
+    let fallbackModel: String?
+    let tokenBudget: Int?
+    let tokensUsed: Int?
+    let tokenEstimatedCalls: Int?
+    let lastInferenceModel: String?
+    let workspaceID: String?
     let selectedAgents: [String]?
     let activeAgent: String?
     let paused: Bool?
@@ -340,6 +346,8 @@ struct AgentRunResponse: Identifiable, Codable {
             mode: mode,
             goal: goal,
             model: model,
+            fallbackModel: fallbackModel, tokenBudget: tokenBudget, tokensUsed: tokensUsed,
+            tokenEstimatedCalls: tokenEstimatedCalls, lastInferenceModel: lastInferenceModel, workspaceID: workspaceID,
             selectedAgents: selectedAgents,
             activeAgent: activeAgent,
             paused: false,
@@ -361,6 +369,12 @@ struct AgentRunResponse: Identifiable, Codable {
         mode: String,
         goal: String,
         model: String,
+        fallbackModel: String? = nil,
+        tokenBudget: Int? = nil,
+        tokensUsed: Int? = nil,
+        tokenEstimatedCalls: Int? = nil,
+        lastInferenceModel: String? = nil,
+        workspaceID: String? = nil,
         selectedAgents: [String]? = nil,
         activeAgent: String? = nil,
         paused: Bool? = nil,
@@ -379,6 +393,12 @@ struct AgentRunResponse: Identifiable, Codable {
         self.mode = mode
         self.goal = goal
         self.model = model
+        self.fallbackModel = fallbackModel
+        self.tokenBudget = tokenBudget
+        self.tokensUsed = tokensUsed
+        self.tokenEstimatedCalls = tokenEstimatedCalls
+        self.lastInferenceModel = lastInferenceModel
+        self.workspaceID = workspaceID
         self.selectedAgents = selectedAgents
         self.activeAgent = activeAgent
         self.paused = paused
@@ -400,6 +420,12 @@ struct AgentRunResponse: Identifiable, Codable {
         mode = try c.decode(String.self, forKey: .mode)
         goal = try c.decode(String.self, forKey: .goal)
         model = try c.decode(String.self, forKey: .model)
+        fallbackModel = try c.decodeIfPresent(String.self, forKey: .fallbackModel)
+        tokenBudget = try c.decodeIfPresent(Int.self, forKey: .tokenBudget)
+        tokensUsed = try c.decodeIfPresent(Int.self, forKey: .tokensUsed)
+        tokenEstimatedCalls = try c.decodeIfPresent(Int.self, forKey: .tokenEstimatedCalls)
+        lastInferenceModel = try c.decodeIfPresent(String.self, forKey: .lastInferenceModel)
+        workspaceID = try c.decodeIfPresent(String.self, forKey: .workspaceID)
         selectedAgents = try c.decodeIfPresent([String].self, forKey: .selectedAgents)
         activeAgent = try c.decodeIfPresent(String.self, forKey: .activeAgent)
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused)
@@ -420,6 +446,12 @@ struct AgentRunResponse: Identifiable, Codable {
         case mode
         case goal
         case model
+        case fallbackModel = "fallback_model"
+        case tokenBudget = "token_budget"
+        case tokensUsed = "tokens_used"
+        case tokenEstimatedCalls = "token_estimated_calls"
+        case lastInferenceModel = "last_inference_model"
+        case workspaceID = "workspace_id"
         case selectedAgents = "selected_agents"
         case activeAgent = "active_agent"
         case paused

@@ -128,7 +128,7 @@ struct GeminiClient {
         return names.sorted()
     }
 
-    static func payload(_ messages: [OutgoingChatMessage], prompt: String, images: [String]?) throws -> Data {
+    static func payload(_ messages: [OutgoingChatMessage], prompt: String, images: [String]?, maxOutputTokens: Int? = nil) throws -> Data {
         var contents = [[String: Any]]()
         for (index, msg) in messages.enumerated() {
             var parts: [[String: Any]] = [["text": msg.content]]
@@ -144,6 +144,10 @@ struct GeminiClient {
         }
         var body: [String: Any] = ["contents": contents]
         if !prompt.isEmpty { body["systemInstruction"] = ["parts": [["text": prompt]]] }
+        if let maxOutputTokens {
+            guard (1...4096).contains(maxOutputTokens) else { throw Failure("حد التوليد غير صالح.") }
+            body["generationConfig"] = ["maxOutputTokens": maxOutputTokens]
+        }
         return try JSONSerialization.data(withJSONObject: body)
     }
 
@@ -186,19 +190,19 @@ struct GeminiClient {
         )
     }
 
-    func stream(model: String, messages: [OutgoingChatMessage], prompt: String, images: [String]?) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+    func stream(model: String, messages: [OutgoingChatMessage], prompt: String, images: [String]?, maxOutputTokens: Int? = nil) -> AsyncThrowingStream<ChatStreamEvent, Error> {
         AsyncThrowingStream { output in
             let task = Task {
                 let session = URLSession(configuration: .ephemeral, delegate: NoGeminiRedirect(), delegateQueue: nil)
                 defer { session.invalidateAndCancel() }
                 do {
                     var req = try request(model: model)
-                    req.httpBody = try Self.payload(messages, prompt: prompt, images: images)
+                    req.httpBody = try Self.payload(messages, prompt: prompt, images: images, maxOutputTokens: maxOutputTokens)
                     var opened: (URLSession.AsyncBytes, URLResponse)?
-                    for attempt in 0..<3 {
+                    for attempt in 0..<(maxOutputTokens == nil ? 3 : 1) {
                         try Task.checkCancellation()
                         let candidate = try await session.bytes(for: req)
-                        if let delay = retryDelayNanoseconds(response: candidate.1, attempt: attempt) {
+                        if maxOutputTokens == nil, let delay = retryDelayNanoseconds(response: candidate.1, attempt: attempt) {
                             try await Task.sleep(nanoseconds: delay)
                             continue
                         }
@@ -236,16 +240,30 @@ extension GeminiClient {
         return (decoded[0].content, turns)
     }
 
-    func agentReply(model: String, payload: String) async throws -> String {
+    struct AgentReply {
+        let text: String
+        let totalTokens: Int?
+    }
+
+    func agentReplyWithUsage(model: String, payload: String, maxOutputTokens: Int? = nil) async throws -> AgentReply {
         let (prompt, turns) = try Self.agentMessages(payload)
         var result = ""
-        for try await packet in stream(model: model, messages: turns, prompt: prompt, images: nil) {
+        var usage: Int?
+        for try await packet in stream(model: model, messages: turns, prompt: prompt, images: nil, maxOutputTokens: maxOutputTokens) {
             try Task.checkCancellation()
             if let error = packet.error { throw Failure(error) }
+            if let total = packet.totalTokens, total > 0 { usage = total }
             result += packet.token
             guard result.utf8.count <= 100_000 else { throw Failure("رد الوكيل أكبر من الحد المتاح.") }
-            if packet.done && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return result }
+            if packet.done && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return AgentReply(text: result, totalTokens: usage)
+            }
         }
         throw Failure("انقطع رد Gemini. لم يُنفّذ أي أمر من الرد الناقص.")
+    }
+
+    func agentReply(model: String, payload: String) async throws -> String {
+        let reply = try await agentReplyWithUsage(model: model, payload: payload)
+        return reply.text
     }
 }

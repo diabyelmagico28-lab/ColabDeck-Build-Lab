@@ -127,6 +127,8 @@ struct HealthResponse: Codable {
     let storageWarning: String?
     let catalogVersion: String?
     let status: String
+    let workspaceID: String?
+    let activeAgentRuns: Int?
     let backend: String
     let uptimeSeconds: Double
     let gpu: GPUInfo
@@ -140,6 +142,8 @@ struct HealthResponse: Codable {
 
     enum CodingKeys: String, CodingKey {
         case status
+        case workspaceID = "workspace_id"
+        case activeAgentRuns = "active_agent_runs"
         case backend
         case storageWarning = "storage_warning"
         case catalogVersion = "catalog_version"

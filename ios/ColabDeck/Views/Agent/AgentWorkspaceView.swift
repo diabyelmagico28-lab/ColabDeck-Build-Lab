@@ -52,6 +52,8 @@ struct AgentWorkspaceView: View {
 
     @State private var goal: String = ""
     @State private var maxSteps: Int = 6
+    @State private var tokenBudget = 128000
+    @State private var fallbackModel = ""
     @State private var autoContinueBatches: Int = 0
     @State private var enabledSkillIDs: Set<String> = ["coder", "director_25d", "github_publisher"]
     @State private var enabledToolIDs: Set<String> = [
@@ -80,7 +82,11 @@ struct AgentWorkspaceView: View {
     private var availableModels: [String] {
         let google = geminiCatalog.split(separator: "\n").map(String.init)
             .filter(GeminiClient.valid).map { "gemini:" + $0 }
-        return session.installedLLMModels + google
+        let poolModels: [String] = session.poolNodes.filter(\.isEnabled).flatMap { node -> [String] in
+            session.nodeStates[node.id]?.status.isConnected == true ? session.nodeStates[node.id]?.installedLLMModels ?? [] : []
+        }
+        var seen = Set<String>()
+        return (session.installedLLMModels + poolModels + google).filter { seen.insert($0).inserted }
     }
 
     private var effectiveModel: String {
@@ -284,21 +290,19 @@ struct AgentWorkspaceView: View {
     }
 
     private func resumeActiveAgentRunIfNeeded() async {
-        guard let api = session.client else { return }
         if let existing = currentRun {
             if (existing.status == "queued" || existing.status == "running" || existing.status == "awaiting_approval"),
                pollTask == nil {
-                isRunning = true
-                pollTask = Task {
-                    await pollRunLoop(runID: existing.runID, api: api)
-                }
+                await reconnectRun(existing)
             }
             return
         }
+        guard let api = session.client else { return }
         guard let runs = try? await api.fetchAgentRuns() else { return }
         recentRuns = runs
         guard let latest = runs.first else { return }
         currentRun = latest
+        activeRunClient = api
         if latest.status == "queued" || latest.status == "running" || latest.status == "awaiting_approval" {
             isRunning = true
             pollTask?.cancel()
@@ -429,6 +433,16 @@ struct AgentWorkspaceView: View {
                 .environment(\.layoutDirection, .leftToRight)
                 .textFieldStyle(.roundedBorder)
 
+            Stepper("ميزانية التوكنز: \(tokenBudget)", value: $tokenBudget, in: 8000...1000000, step: 8000)
+                .font(.subheadline)
+            if !effectiveModel.hasPrefix("gemini:") {
+                Picker("Gemini اختياري عند تعذر المحلي", selection: $fallbackModel) {
+                    Text("بدون تحويل").tag("")
+                    ForEach(availableModels.filter { $0.hasPrefix("gemini:") }, id: \.self) { Text($0).tag($0) }
+                }
+                Text("كل طلب Gemini يحتاج موافقتك وقد يستهلك رصيدًا.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Stepper("الحد الأقصى للخطوات: \(maxSteps)", value: $maxSteps, in: 1...16)
                 .font(.subheadline)
 
@@ -526,7 +540,7 @@ struct AgentWorkspaceView: View {
             if mode == .team && autoECCGuardrails {
                 Text("يلزم فحص الملفات والموافقة على التعديل والتحقق من النتيجة.").font(.caption).foregroundStyle(.secondary)
             }
-            Toggle(isOn: Binding(get: { requireApproval || (mode == .team && autoECCGuardrails) || effectiveModel.hasPrefix("gemini:") || enabledToolIDs.contains("browser_edit") },
+            Toggle(isOn: Binding(get: { requireApproval || (mode == .team) || effectiveModel.hasPrefix("gemini:") || enabledToolIDs.contains("browser_edit") },
                                  set: { requireApproval = $0 })) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("طلب موافقة قبل التنفيذ")
@@ -536,7 +550,7 @@ struct AgentWorkspaceView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .disabled((mode == .team && autoECCGuardrails) || effectiveModel.hasPrefix("gemini:") || enabledToolIDs.contains("browser_edit"))
+            .disabled((mode == .team) || effectiveModel.hasPrefix("gemini:") || enabledToolIDs.contains("browser_edit"))
             .tint(Color(red: 0.05, green: 0.52, blue: 0.45))
 
             Toggle(isOn: Binding(
@@ -639,7 +653,7 @@ struct AgentWorkspaceView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color(red: 0.05, green: 0.52, blue: 0.45))
-                .disabled(effectiveModel.isEmpty || isRunning || !session.connectionState.isConnected || goal.trimmingCharacters(in: .whitespacesAndNewlines).count < 2)
+                .disabled(effectiveModel.isEmpty || isRunning || session.connectedNodeCount == 0 || goal.trimmingCharacters(in: .whitespacesAndNewlines).count < 2)
 
                 if isRunning {
                     Button {
@@ -777,6 +791,20 @@ struct AgentWorkspaceView: View {
                 statusBadge(run.status)
             }
 
+            if let budget = run.tokenBudget, let used = run.tokensUsed {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("التوكنز: \(used) / \(budget)").font(.caption.monospacedDigit())
+                    ProgressView(value: Double(min(used, budget)), total: Double(max(1, budget)))
+                    if (run.tokenEstimatedCalls ?? 0) > 0 {
+                        Text("يشمل حجوزات تقديرية لطلبات بدون قياس مؤكد.").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if let model = run.lastInferenceModel { Text(model).font(.caption2).textSelection(.enabled) }
+                }
+            }
+            if !isRunning && ["queued", "running", "awaiting_approval"].contains(run.status) {
+                Button("إعادة الاتصال بالمهمة") { Task { await reconnectRun(run) } }
+                    .buttonStyle(.bordered)
+            }
             if run.status == "paused" && (run.canResume ?? true) {
                 Button {
                     Task { await resumeRun(run.runID) }
@@ -786,6 +814,11 @@ struct AgentWorkspaceView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.cyan)
+                if let budget = run.tokenBudget, budget < 1000000 {
+                    Button("زيادة الميزانية واستكمال (+32k بحد أقصى)") {
+                        Task { await resumeRun(run.runID, addTokens: min(32000, 1000000 - budget)) }
+                    }.buttonStyle(.bordered).disabled(isRunning)
+                }
             } else if (run.status == "failed" || run.status == "cancelled") && (run.canRetry ?? true) {
                 Button {
                     Task { await retryRun(run.runID) }
@@ -949,6 +982,7 @@ struct AgentWorkspaceView: View {
                     ForEach(recentRuns) { item in
                         Button {
                             currentRun = item
+                            activeRunClient = session.client
                             showRunsHistorySheet = false
                             if item.status == "running" || item.status == "queued" || item.status == "awaiting_approval",
                                let api = session.client {
@@ -1051,7 +1085,9 @@ struct AgentWorkspaceView: View {
                 repoSubdir: repoSubdir.trimmingCharacters(in: .whitespacesAndNewlines),
                 autoECCGuardrails: autoECCGuardrails,
                 autoContinueBatches: autoContinueBatches,
-                sandboxAutoApprove: sandboxAutoApprove && !modelToUse.hasPrefix("gemini:") && !enabledToolIDs.contains("browser_edit")
+                sandboxAutoApprove: sandboxAutoApprove && !modelToUse.hasPrefix("gemini:") && !enabledToolIDs.contains("browser_edit"),
+                tokenBudget: tokenBudget,
+                fallbackModel: !modelToUse.hasPrefix("gemini:") && availableModels.contains(fallbackModel) ? fallbackModel : nil
             )
             currentRun = started
             pollTask = Task {
@@ -1077,14 +1113,40 @@ struct AgentWorkspaceView: View {
         }
     }
 
-    private func resumeRun(_ runID: String) async {
-        guard let api = activeRunClient ?? session.client else { return }
+    private func reconnectRun(_ run: AgentRunResponse) async {
+        let api = run.workspaceID.flatMap { session.client(forWorkspaceID: $0) } ?? activeRunClient
+        guard let api else { errorMessage = "اتصل بمساحة العمل الأصلية أولًا."; return }
+        do {
+            let refreshed = try await api.pollAgentRun(runID: run.runID)
+            guard run.workspaceID == nil || refreshed.workspaceID == run.workspaceID else {
+                throw URLError(.cannotParseResponse)
+            }
+            activeRunClient = api
+            currentRun = refreshed
+            errorMessage = nil
+            if ["queued", "running", "awaiting_approval"].contains(refreshed.status) {
+                isRunning = true
+                pollTask?.cancel()
+                pollTask = Task { await pollRunLoop(runID: refreshed.runID, api: api) }
+            } else { isRunning = false }
+        } catch { errorMessage = error.localizedDescription; isRunning = false }
+    }
+
+    private func resumeRun(_ runID: String, addTokens: Int = 0) async {
+        guard let run = currentRun, run.runID == runID,
+              let api = run.workspaceID.flatMap({ session.client(forWorkspaceID: $0) }) ?? activeRunClient else {
+            errorMessage = "اتصل بمساحة العمل الأصلية أولًا."
+            return
+        }
         errorMessage = nil
         isRunning = true
         do {
+            let checked = try await api.pollAgentRun(runID: runID)
+            guard run.workspaceID == nil || checked.workspaceID == run.workspaceID else { throw URLError(.cannotParseResponse) }
+            activeRunClient = api
             let resumed = try await api.resumeAgentRun(
                 runID: runID,
-                githubToken: needsGitHubToken ? session.githubToken : nil
+                githubToken: needsGitHubToken ? session.githubToken : nil, addTokens: addTokens
             )
             currentRun = resumed
             pollTask?.cancel()
@@ -1140,6 +1202,9 @@ struct AgentWorkspaceView: View {
         while !Task.isCancelled {
             do {
                 let updated = try await api.pollAgentRun(runID: runID)
+                if let identity = currentRun?.workspaceID, updated.workspaceID != identity {
+                    throw URLError(.cannotParseResponse)
+                }
                 consecutiveErrors = 0
                 currentRun = updated
 
@@ -1191,15 +1256,26 @@ struct AgentWorkspaceView: View {
         approvalBusy = true
         defer { approvalBusy = false }
         var note = approvalNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        var usageTokens: Int?
         do {
             if approved && pending.tool == "gemini_request" {
-                guard expected != nil, let name = pending.args?["model"], run.model == "gemini:" + name,
-                      availableModels.contains(run.model), let key = KeychainHelper.load(account: GeminiClient.account),
+                guard expected != nil, let name = pending.args?["model"],
+                      [run.model, run.fallbackModel ?? ""].contains("gemini:" + name),
+                      availableModels.contains("gemini:" + name), let key = KeychainHelper.load(account: GeminiClient.account),
                       let payload = pending.args?["messages"] else { throw GeminiClient.Failure("راجع إعدادات Gemini.") }
-                note = try await GeminiClient(key: key).agentReply(model: name, payload: payload)
+                let cap = (pending.args?["max_output_tokens"]).flatMap { Int($0) }
+                guard run.tokenBudget == nil || cap.map({ (1...4096).contains($0) }) == true else {
+                    throw GeminiClient.Failure("لم يتم تأكيد حد التوليد.")
+                }
+                if cap != nil, let actionID = expected {
+                    try await api.claimGeminiAction(runID: runID, actionID: actionID)
+                }
+                let reply = try await GeminiClient(key: key).agentReplyWithUsage(model: name, payload: payload, maxOutputTokens: cap)
+                note = reply.text
+                usageTokens = reply.totalTokens
             }
             guard currentRun?.pendingAction?.actionID == expected, currentRun?.runID == runID, (activeRunClient ?? session.client) === api else { return }
-            try await api.approveAgentAction(runID: runID, approved: approved, note: note, actionID: expected)
+            try await api.approveAgentAction(runID: runID, approved: approved, note: note, actionID: expected, usageTokens: usageTokens)
             approvalNote = ""
             if let cur = currentRun, cur.runID == runID, cur.pendingAction?.actionID == expected {
                 currentRun = cur.clearingPendingAction()

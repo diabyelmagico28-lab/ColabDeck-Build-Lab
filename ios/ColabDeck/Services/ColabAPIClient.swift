@@ -666,7 +666,9 @@ final class ColabAPIClient {
         buildLog: String? = nil,
         priorRunID: String? = nil,
         autoContinueBatches: Int = 0,
-        sandboxAutoApprove: Bool = false
+        sandboxAutoApprove: Bool = false,
+        tokenBudget: Int = 128000,
+        fallbackModel: String? = nil
     ) async throws -> AgentRunResponse {
         struct Payload: Encodable {
             let goal: String
@@ -680,6 +682,8 @@ final class ColabAPIClient {
             let prior_run_id: String?
             let github_token: String?
             let max_steps: Int
+            let token_budget: Int
+            let fallback_model: String?
             let auto_continue_batches: Int
             let sandbox_auto_approve: Bool
             let selected_agents: [String]
@@ -696,12 +700,14 @@ final class ColabAPIClient {
                 mode: mode.rawValue,
                 enabled_skills: enabledSkills,
                 enabled_tools: enabledTools,
-                require_approval: requireApproval || (mode == .team && autoECCGuardrails),
+                require_approval: requireApproval || mode == .team,
                 auto_ecc_guardrails: autoECCGuardrails,
                 build_log: buildLog,
                 prior_run_id: priorRunID,
                 github_token: (cleanGH?.isEmpty == false) ? cleanGH : nil,
                 max_steps: clampedSteps,
+                token_budget: tokenBudget,
+                fallback_model: fallbackModel,
                 auto_continue_batches: clampedBatches,
                 sandbox_auto_approve: sandboxAutoApprove,
                 selected_agents: selectedAgents,
@@ -741,14 +747,23 @@ final class ColabAPIClient {
         return try JSONDecoder().decode(AgentRunResponse.self, from: data)
     }
 
-    func approveAgentAction(runID: String, approved: Bool, note: String = "", actionID: String? = nil) async throws {
+    func claimGeminiAction(runID: String, actionID: String) async throws {
+        struct Claim: Encodable { let action_id: String }
+        let req = try makeRequest(path: "/api/agent/runs/\(encodePathSegment(runID))/claim-gemini",
+                                  method: "POST", body: JSONEncoder().encode(Claim(action_id: actionID)))
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+    }
+
+    func approveAgentAction(runID: String, approved: Bool, note: String = "", actionID: String? = nil, usageTokens: Int? = nil) async throws {
         struct Payload: Encodable {
             let approved: Bool
             let note: String
             let action_id: String?
+            let usage_tokens: Int?
         }
         let safeID = encodePathSegment(runID)
-        let body = try JSONEncoder().encode(Payload(approved: approved, note: note, action_id: actionID))
+        let body = try JSONEncoder().encode(Payload(approved: approved, note: note, action_id: actionID, usage_tokens: usageTokens))
         let req = try makeRequest(path: "/api/agent/runs/\(safeID)/approve", method: "POST", body: body)
         let (data, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: data)
@@ -761,14 +776,15 @@ final class ColabAPIClient {
         try validateHTTPResponse(response, data: data)
     }
 
-    func resumeAgentRun(runID: String, githubToken: String? = nil, instruction: String? = nil) async throws -> AgentRunResponse {
+    func resumeAgentRun(runID: String, githubToken: String? = nil, instruction: String? = nil, addTokens: Int = 0) async throws -> AgentRunResponse {
         struct Payload: Encodable {
             let github_token: String?
             let instruction: String?
+            let add_tokens: Int
         }
         let safeID = encodePathSegment(runID)
         let cleanGH = githubToken?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = try JSONEncoder().encode(Payload(github_token: (cleanGH?.isEmpty == false) ? cleanGH : nil, instruction: instruction))
+        let body = try JSONEncoder().encode(Payload(github_token: (cleanGH?.isEmpty == false) ? cleanGH : nil, instruction: instruction, add_tokens: addTokens))
         let req = try makeRequest(path: "/api/agent/runs/\(safeID)/resume", method: "POST", body: body, timeoutInterval: 20)
         let (data, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: data)

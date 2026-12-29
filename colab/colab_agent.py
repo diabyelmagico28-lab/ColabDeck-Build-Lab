@@ -677,7 +677,7 @@ class RuntimeState:
             except Exception as exc:
                 AUDIT_LOG.warning("Nonfatal %s at line %d", type(exc).__name__, exc.__traceback__.tb_lineno)
 
-    def save_agent_runs(self) -> None:
+    def save_agent_runs(self, *, strict: bool = False) -> None:
         try:
             AGENT_RUNS_FILE.parent.mkdir(parents=True, exist_ok=True)
             with self.lock:
@@ -699,6 +699,8 @@ class RuntimeState:
                 _atomic_json(AGENT_RUNS_FILE, sanitized)
         except Exception as exc:
             AUDIT_LOG.warning("save runs: %s", type(exc).__name__)
+            if strict:
+                raise
 
     def _load_orchestrator_logs(self) -> None:
         if ORCHESTRATOR_FILE.exists():
@@ -954,6 +956,8 @@ class AgentRunRequest(BaseModel):
     build_log: Optional[str] = Field(default=None, max_length=100000)
     prior_run_id: Optional[str] = Field(default=None, pattern=r"^agent_[0-9a-f]{10}$")
     max_steps: int = Field(default=6, ge=1, le=16)
+    token_budget: int = Field(default=128000, ge=1024, le=1000000)
+    fallback_model: Optional[str] = Field(default=None, pattern=r"^gemini:gemini-[A-Za-z0-9._-]+$", max_length=200)
     auto_continue_batches: int = Field(default=0, ge=0, le=3)
     sandbox_auto_approve: bool = Field(default=False)
     selected_agents: List[str] = Field(default_factory=list)
@@ -963,13 +967,19 @@ class AgentRunRequest(BaseModel):
 class AgentResumeRequest(BaseModel):
     github_token: Optional[str] = None
     extra_steps: int = Field(default=0, ge=0, le=16)
+    add_tokens: int = Field(default=0, ge=0, le=1000000)
     instruction: Optional[str] = Field(default=None, max_length=2000)
+
+
+class GeminiClaimRequest(BaseModel):
+    action_id: str = Field(min_length=1, max_length=80)
 
 
 class AgentApprovalRequest(BaseModel):
     approved: bool
     note: Optional[str] = None
     action_id: Optional[str] = None
+    usage_tokens: Optional[int] = Field(default=None, ge=1, le=10000000)
 
 
 class ChatRouteRequest(BaseModel):
@@ -6617,14 +6627,24 @@ def _execute_tool(tool_name: str, args: Dict[str, Any], github_token: Optional[s
     return f"Unknown tool: {tool_name}", None
 
 
-def _agent_llm_call(model: str, messages: List[Dict[str, Any]]) -> str:
+def _agent_llm_call(model: str, messages: List[Dict[str, Any]], *,
+                    max_output_tokens: Optional[int] = None, usage: Optional[Dict[str, int]] = None) -> str:
     _unload_video_if_loaded()
+    options = {"temperature": 0.3}
+    if max_output_tokens is not None:
+        options["num_predict"] = max_output_tokens
     resp = ollama_request_json(
         "/api/chat",
         method="POST",
-        payload={"model": model, "messages": messages, "stream": False, "options": {"temperature": 0.3}},
+        payload={"model": model, "messages": messages, "stream": False, "options": options},
         timeout=180.0,
     )
+    if usage is not None:
+        counts = (resp.get("prompt_eval_count"), resp.get("eval_count"))
+        if all(type(value) is int and value >= 0 for value in counts) and sum(counts) > 0:
+            usage["total"] = sum(counts)
+        if resp.get("done_reason") == "length":
+            usage["truncated"] = 1
     msg = resp.get("message") or {}
     tcs = msg.get("tool_calls")
     if isinstance(tcs, list) and tcs:
@@ -6722,7 +6742,8 @@ def _req_snapshot_without_secret(req: AgentRunRequest) -> Dict[str, Any]:
     return snap
 
 
-def _request_approval(run_id: str, tool_name: str, args: Dict[str, Any]) -> Tuple[bool, str]:
+def _request_approval(run_id: str, tool_name: str, args: Dict[str, Any], *,
+                      result_usage: Optional[Dict[str, int]] = None) -> Tuple[bool, str]:
     ev = threading.Event()
     pending = {
         "tool": tool_name,
@@ -6772,22 +6793,99 @@ def _request_approval(run_id: str, tool_name: str, args: Dict[str, Any]) -> Tupl
         return False, "تم إيقاف التشغيل مؤقتًا."
     if not decided:
         return False, "انتهت مهلة انتظار الموافقة."
+    if result_usage is not None and tool_name == "gemini_request":
+        total = decision.get("usage_tokens")
+        if type(total) is int and total > 0:
+            result_usage["total"] = total
     return bool(decision.get("approved", False)), str(decision.get("note") or "")
 
 
-def _agent_inference(run_id: str, model: str, messages: List[Dict[str, Any]]) -> str:
+class AgentInferenceInterrupted(Exception):
+    """A provider failed; preserve the last checkpoint instead of retrying side effects."""
+
+
+class AgentBudgetExceeded(AgentInferenceInterrupted):
+    pass
+
+
+def _reserve_agent_tokens(run_id, model, messages):
+    # Conservative preflight: UTF-8 bytes plus per-turn framing. Provider token counts
+    # may differ, so client/server reservations are not a provider billing guarantee.
+    estimated_input = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 32 * len(messages)
+    with STATE.lock:
+        run = STATE.agent_runs.get(run_id)
+        if not run or run.get("cancelled") or run.get("pause_requested"):
+            raise AgentInferenceInterrupted("Run is not available for inference.")
+        budget = int(run.setdefault("token_budget", 128000))
+        used = int(run.setdefault("tokens_used", 0))
+        max_output = min(4096, budget - used - estimated_input)
+        if max_output < 64:
+            raise AgentBudgetExceeded("Token budget reached. Increase the budget explicitly to resume.")
+        reservation = estimated_input + max_output
+        run["tokens_used"] = used + reservation
+        run["token_estimated_calls"] = int(run.get("token_estimated_calls", 0)) + 1
+        run["last_inference_model"] = model
+        run["updated_at"] = time.time()
+        try:
+            STATE.save_agent_runs(strict=True)
+        except Exception as exc:
+            raise AgentInferenceInterrupted("Could not persist token reservation; no provider request sent.") from exc
+    return reservation, max_output
+
+
+def _settle_agent_tokens(run_id, reservation, usage):
+    with STATE.lock:
+        run = STATE.agent_runs[run_id]
+        total = usage.get("total")
+        if type(total) is int and total > 0:
+            run["tokens_used"] = int(run["tokens_used"]) - reservation + total
+            run["token_estimated_calls"] = max(0, int(run["token_estimated_calls"]) - 1)
+        run["updated_at"] = time.time()
+        try:
+            STATE.save_agent_runs(strict=True)
+        except Exception as exc:
+            raise AgentInferenceInterrupted("Token usage could not be saved; pause before continuing.") from exc
+        if run["tokens_used"] > run["token_budget"]:
+            raise AgentBudgetExceeded("Reported provider usage exceeded the budget; run paused.")
+
+
+def _agent_provider_call(run_id, model, messages):
+    reservation, max_output = _reserve_agent_tokens(run_id, model, messages)
+    usage = {}
     if not model.startswith("gemini:"):
-        return _agent_llm_call(model, messages)
-    # Only the iOS client talks to Google. A model reply is bound to one pending action.
-    payload = json.dumps(messages, ensure_ascii=False)
-    if len(payload.encode()) > 200000:
-        raise ValueError("سياق Gemini كبير. قلّل حجم المراجع أو عدد الخطوات.")
-    ok, reply = _request_approval(run_id, "gemini_request", {"messages": payload, "model": model[7:]})
-    if _is_agent_paused(run_id) or _is_agent_cancelled(run_id):
-        return ""
-    if not ok or not reply.strip():
-        raise ValueError("لم يُعتمد طلب Gemini أو انتهت مهلته.")
-    return reply.strip()
+        answer = _agent_llm_call(model, messages, max_output_tokens=max_output, usage=usage)
+    else:
+        payload = json.dumps(messages, ensure_ascii=False)
+        if len(payload.encode("utf-8")) > 200000:
+            raise AgentInferenceInterrupted("Gemini context is too large.")
+        # This is a fresh, action-bound approval even when the local model failed.
+        ok, reply = _request_approval(run_id, "gemini_request",
+            {"messages": payload, "model": model[7:], "max_output_tokens": max_output,
+             "reserved_tokens": reservation}, result_usage=usage)
+        if _is_agent_paused(run_id) or _is_agent_cancelled(run_id):
+            return ""
+        if not ok or not reply.strip():
+            raise AgentInferenceInterrupted("Gemini request not approved or no complete reply received.")
+        answer = reply.strip()
+    _settle_agent_tokens(run_id, reservation, usage)
+    if usage.get("truncated"):
+        raise AgentInferenceInterrupted("Output limit reached; incomplete model reply was not executed.")
+    return answer
+
+
+def _agent_inference(run_id: str, model: str, messages: List[Dict[str, Any]]) -> str:
+    try:
+        return _agent_provider_call(run_id, model, messages)
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        with STATE.lock:
+            run = STATE.agent_runs.get(run_id) or {}
+            fallback = run.get("fallback_model")
+        # Only explicit local-to-Gemini fallback, and never retry after refusal or budget exhaustion.
+        transient = not isinstance(exc, urllib.error.HTTPError) or exc.code in (404, 429, 500, 502, 503, 504)
+        if not model.startswith("gemini:") and transient and isinstance(fallback, str) and re.fullmatch(
+                r"gemini:gemini-[A-Za-z0-9._-]+", fallback):
+            return _agent_provider_call(run_id, fallback, messages)
+        raise AgentInferenceInterrupted("Local provider unavailable. Resume on the same workspace when ready.") from exc
 
 
 def _save_run_checkpoint(
@@ -7079,7 +7177,7 @@ def _run_agent_workflow(
     req: AgentRunRequest,
     resume_state: Optional[Dict[str, Any]] = None,
 ) -> None:
-    if req.auto_ecc_guardrails and req.mode == "team":
+    if req.mode == "team":
         req.require_approval = True
     rules = _project_rules()
     ecc = _ecc_prompts(req.auto_ecc_guardrails, rules)
@@ -7095,9 +7193,9 @@ def _run_agent_workflow(
             if tname in always_approve_tools:
                 return True
             return req.require_approval or req.model.startswith("gemini:")
-        if getattr(req, "sandbox_auto_approve", False) and tname in SANDBOX_REVERSIBLE_TOOLS and not req.model.startswith("gemini:"):
+        if getattr(req, "sandbox_auto_approve", False) and tname in SANDBOX_REVERSIBLE_TOOLS and not req.model.startswith("gemini:") and not req.fallback_model:
             return False
-        return (req.require_approval or req.model.startswith("gemini:")) and tname in APPROVAL_REQUIRED_TOOLS
+        return (req.require_approval or req.model.startswith("gemini:") or bool(req.fallback_model)) and tname in APPROVAL_REQUIRED_TOOLS
 
     def _ensure_sandbox_snapshot(tname: str, role_id: str) -> None:
         if getattr(req, "sandbox_auto_approve", False) and not sandbox_snap_state["saved"] and tname in SANDBOX_REVERSIBLE_TOOLS:
@@ -7592,8 +7690,9 @@ def _run_agent_workflow(
         if _is_agent_cancelled(run_id):
             _update_agent_run(run_id, status="cancelled", can_retry=True)
             return
-        if _is_agent_paused(run_id):
-            _update_agent_run(run_id, status="paused", paused=True, can_resume=True)
+        if _is_agent_paused(run_id) or isinstance(exc, AgentInferenceInterrupted):
+            _update_agent_run(run_id, status="paused", paused=True, can_resume=True,
+                              pending_action=None, error=str(exc)[:600])
             return
         _append_agent_step(run_id, "worker", f"خطأ أثناء التنفيذ: {exc}", status="failed")
         _update_agent_run(run_id, status="failed", error=str(exc), can_retry=True)
@@ -7620,6 +7719,31 @@ def _health_tags():
         return _health_cache[1]
 
 
+def _workspace_identity():
+    # Survives a tunnel/process restart only when MEDIA_DIR is persistent.
+    path = MEDIA_DIR / "workspace-id.txt"
+    try:
+        with STATE.lock:
+            if not path.exists():
+                value = uuid.uuid4().hex
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="ascii") as handle:
+                    handle.write(value)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            value = path.read_text(encoding="ascii").strip()
+            return value if re.fullmatch(r"[a-f0-9]{32}", value) else None
+    except OSError:
+        return None
+
+
+def _active_agent_count():
+    with STATE.lock:
+        active = {rid for rid, run in STATE.agent_runs.items()
+                  if run.get("status") in ("queued", "running", "awaiting_approval")}
+        return len(active | _ACTIVE_AGENT_WORKERS)
+
+
 @app.get("/api/health", dependencies=[Depends(verify_token)])
 def get_health() -> Dict[str, Any]:
     gpu = probe_gpu()
@@ -7639,6 +7763,8 @@ def get_health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "storage_warning": _storage_notice(),
+        "workspace_id": _workspace_identity(),
+        "active_agent_runs": _active_agent_count(),
         "catalog_version": next(iter(load_catalog()), {}).get("catalog_version", "legacy"),
         "backend": BACKEND_NAME,
         "uptime_seconds": round(time.time() - START_TIME, 1),
@@ -9835,6 +9961,30 @@ def list_agent_runs() -> Dict[str, Any]:
     return {"runs": runs[:25]}
 
 
+_ACTIVE_AGENT_WORKERS = set()
+
+
+def _submit_agent_workflow(run_id, req, checkpoint=None):
+    with STATE.lock:
+        if run_id in _ACTIVE_AGENT_WORKERS:
+            raise HTTPException(409, "Previous worker is still stopping.")
+        _ACTIVE_AGENT_WORKERS.add(run_id)
+
+    def worker():
+        try:
+            _run_agent_workflow(run_id, req, checkpoint)
+        finally:
+            with STATE.lock:
+                _ACTIVE_AGENT_WORKERS.discard(run_id)
+    try:
+        _BG_POOL.submit(worker)
+    except Exception:
+        with STATE.lock:
+            _ACTIVE_AGENT_WORKERS.discard(run_id)
+        _update_agent_run(run_id, status="paused", paused=True, can_resume=True, error="Worker unavailable.")
+        raise
+
+
 @app.post("/api/agent/mobile-run", dependencies=[Depends(verify_token)])
 def start_mobile_run(req: AgentRunRequest) -> Dict[str, Any]:
     if req.model.startswith("gemini:") and not re.fullmatch(r"gemini:gemini-[A-Za-z0-9._-]+", req.model):
@@ -9845,6 +9995,8 @@ def start_mobile_run(req: AgentRunRequest) -> Dict[str, Any]:
 
 @app.post("/api/agent/run", dependencies=[Depends(verify_token)])
 def start_agent_run(req: AgentRunRequest) -> Dict[str, Any]:
+    if req.fallback_model and req.model.startswith("gemini:"):
+        raise HTTPException(422, "Gemini fallback requires a local primary model.")
     if req.build_log or req.prior_run_id:
         if req.mode != "develop":
             raise HTTPException(422, "السجل والذاكرة اختياريان لوضع التطوير فقط")
@@ -9857,7 +10009,7 @@ def start_agent_run(req: AgentRunRequest) -> Dict[str, Any]:
             prior = _develop_directory(req.prior_run_id) / "task.json"
             if not prior.is_file() or not json.loads(prior.read_text()).get("review"):
                 raise HTTPException(409, "لم تتوفر مراجعة مكتملة للمهمة السابقة على هذا الخادم")
-    if req.auto_ecc_guardrails and req.mode == "team":
+    if req.mode == "team":
         req.require_approval = True
     with STATE.lock:
         active_runs = sum(
@@ -9869,10 +10021,16 @@ def start_agent_run(req: AgentRunRequest) -> Dict[str, Any]:
         now = time.time()
         run_state: Dict[str, Any] = {
             "run_id": run_id,
+            "workspace_id": _workspace_identity(),
             "status": "queued",
             "mode": req.mode,
             "goal": req.goal,
             "model": req.model,
+            "fallback_model": req.fallback_model,
+            "token_budget": req.token_budget,
+            "tokens_used": 0,
+            "token_estimated_calls": 0,
+            "last_inference_model": None,
             "selected_agents": list(req.selected_agents),
             "active_agent": None,
             "paused": False,
@@ -9901,7 +10059,7 @@ def start_agent_run(req: AgentRunRequest) -> Dict[str, Any]:
         STATE.agent_runs[run_id] = run_state
     STATE.save_agent_runs()
     _prune_storage()
-    _BG_POOL.submit(_run_agent_workflow, run_id, req)
+    _submit_agent_workflow(run_id, req)
     with STATE.lock:
         return copy.deepcopy(run_state)
 
@@ -9915,6 +10073,25 @@ def get_agent_run(run_id: str) -> Dict[str, Any]:
         return copy.deepcopy(run)
 
 
+@app.post("/api/agent/runs/{run_id}/claim-gemini", dependencies=[Depends(verify_token)])
+def claim_gemini_action(run_id: str, req: GeminiClaimRequest):
+    # One mobile provider attempt for each persisted reservation, even across UI retries.
+    with STATE.lock:
+        run = STATE.agent_runs.get(run_id) or {}
+        pending = run.get("pending_action") or {}
+        event = STATE.agent_events.get(run_id)
+        if (not event or event.is_set() or run.get("cancelled") or run.get("pause_requested")
+                or pending.get("tool") != "gemini_request" or pending.get("action_id") != req.action_id
+                or pending.get("claimed")):
+            raise HTTPException(409, "Gemini action is stale or already claimed.")
+        pending["claimed"] = True
+        try:
+            STATE.save_agent_runs(strict=True)
+        except Exception as exc:
+            raise HTTPException(503, "Cannot persist Gemini claim.") from exc
+    return {"status": "claimed", "action_id": req.action_id}
+
+
 @app.post("/api/agent/runs/{run_id}/approve", dependencies=[Depends(verify_token)])
 def approve_agent_action(run_id: str, req: AgentApprovalRequest) -> Dict[str, Any]:
     with STATE.lock:
@@ -9923,11 +10100,12 @@ def approve_agent_action(run_id: str, req: AgentApprovalRequest) -> Dict[str, An
             raise HTTPException(status_code=404, detail="No pending approval for this run.")
         run = STATE.agent_runs.get(run_id) or {}
         pending = run.get("pending_action") or {}
-        bound = run.get("mode") == "develop" or run.get("model", "").startswith("gemini:") or pending.get("tool") == "browser_edit"
+        bound = run.get("mode") == "develop" or run.get("model", "").startswith("gemini:") or pending.get("tool") in ("browser_edit", "gemini_request")
         if (ev.is_set() or not pending or run.get("cancelled") or run.get("pause_requested") or
                 ((bound or req.action_id is not None) and req.action_id != pending.get("action_id"))):
             raise HTTPException(status_code=409, detail="This approval is stale. Refresh the run.")
-        STATE.agent_decisions[run_id] = {"approved": req.approved, "note": req.note or ""}
+        STATE.agent_decisions[run_id] = {"approved": req.approved, "note": req.note or "",
+                                         "usage_tokens": req.usage_tokens if pending.get("tool") == "gemini_request" and req.approved else None}
         ev.set()
     return {"status": "received", "run_id": run_id, "approved": req.approved}
 
@@ -9968,7 +10146,7 @@ def resume_agent_run(run_id: str, body: Optional[AgentResumeRequest] = None) -> 
             raise HTTPException(status_code=409, detail="No checkpoint available to resume.")
         if body and body.github_token:
             snap["github_token"] = body.github_token
-        if run_id in _DEVELOPING:
+        if run_id in _DEVELOPING or run_id in _ACTIVE_AGENT_WORKERS:
             raise HTTPException(409, "انتظر توقف العامل السابق")
         if snap.get("mode")=="develop":
             if run["status"]=="completed":
@@ -9984,7 +10162,13 @@ def resume_agent_run(run_id: str, body: Optional[AgentResumeRequest] = None) -> 
             if body and body.extra_steps:
                 snap["max_steps"] = body.extra_steps
         snap["max_steps"] = min(16, int(snap.get("max_steps", 6)))
+        current_budget = int(run.get("token_budget", snap.get("token_budget", 128000)))
+        extra = body.add_tokens if body else 0
+        if current_budget + extra > 1000000:
+            raise HTTPException(422, "Token budget cannot exceed 1000000.")
+        snap["token_budget"] = current_budget + extra
         req = AgentRunRequest(**snap)
+        run["token_budget"] = req.token_budget
         run["cancelled"] = False
         run["paused"] = False
         run["pause_requested"] = False
@@ -9994,7 +10178,7 @@ def resume_agent_run(run_id: str, body: Optional[AgentResumeRequest] = None) -> 
         run["updated_at"] = time.time()
         snapshot = copy.deepcopy(run)
     STATE.save_agent_runs()
-    _BG_POOL.submit(_run_agent_workflow, run_id, req, dict(ckpt))
+    _submit_agent_workflow(run_id, req, dict(ckpt))
     return snapshot
 
 
@@ -10010,6 +10194,8 @@ def retry_agent_run(run_id: str, body: Optional[AgentResumeRequest] = None) -> D
             raise HTTPException(status_code=404, detail="Agent run not found.")
         if run.get("status") in ("queued", "running", "awaiting_approval"):
             return copy.deepcopy(run)
+        if run_id in _ACTIVE_AGENT_WORKERS:
+            raise HTTPException(409, "Previous worker is still stopping.")
         ckpt = run.get("checkpoint") or {}
         snap = dict(ckpt.get("req_snapshot") or {})
         if not snap:
@@ -10022,7 +10208,13 @@ def retry_agent_run(run_id: str, body: Optional[AgentResumeRequest] = None) -> D
         if body and body.github_token:
             snap["github_token"] = body.github_token
         snap["max_steps"] = min(16, int(snap.get("max_steps", 6)))
+        current_budget = int(run.get("token_budget", snap.get("token_budget", 128000)))
+        extra = body.add_tokens if body else 0
+        if current_budget + extra > 1000000:
+            raise HTTPException(422, "Token budget cannot exceed 1000000.")
+        snap["token_budget"] = current_budget + extra
         req = AgentRunRequest(**snap)
+        run["token_budget"] = req.token_budget
         run["cancelled"] = False
         run["paused"] = False
         run["pause_requested"] = False
@@ -10034,7 +10226,7 @@ def retry_agent_run(run_id: str, body: Optional[AgentResumeRequest] = None) -> D
         snapshot = copy.deepcopy(run)
     STATE.save_agent_runs()
     # Retry cleanly from beginning of workflow while preserving prior audit log steps
-    _BG_POOL.submit(_run_agent_workflow, run_id, req, None)
+    _submit_agent_workflow(run_id, req)
     return snapshot
 
 

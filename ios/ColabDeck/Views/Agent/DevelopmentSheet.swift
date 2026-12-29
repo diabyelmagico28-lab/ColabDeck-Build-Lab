@@ -5,10 +5,11 @@ struct DevelopmentSheet: View {
     let model: String
     let hasToken: Bool
     let previous: String?
-    let start: (String, Int, Bool, String?, String?) -> Void
+    let start: (String, Int, Bool, String?, String?, Int) -> Void
     @Binding var goal: String
     @Environment(\.dismiss) private var dismiss
     @State private var steps = 6
+    @State private var tokenBudget = 128000
     @State private var sendToken = false
     @State private var logText = ""
     @State private var reuse = false
@@ -38,6 +39,7 @@ struct DevelopmentSheet: View {
                     Text(host ?? "اتصل بالخادم الرئيسي أولًا").foregroundStyle(.secondary)
                     Text(model)
                     Stepper("خطوات الدفعة · \(steps)", value: $steps, in: 1...16)
+                    Stepper("ميزانية التوكنز: \(tokenBudget)", value: $tokenBudget, in: 8000...1000000, step: 8000)
                     if hasToken {
                         Toggle("إرسال مفتاح GitHub للخادم لقراءة المستودع الخاص", isOn: $sendToken)
                     } else {
@@ -53,7 +55,7 @@ struct DevelopmentSheet: View {
                         let request = goal.trimmingCharacters(in: .whitespacesAndNewlines)
                         dismiss()
                         let log = logText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        start(request, steps, sendToken, log.isEmpty ? nil : log, reuse ? previous : nil)
+                        start(request, steps, sendToken, log.isEmpty ? nil : log, reuse ? previous : nil, tokenBudget)
                     }
                     .disabled(host == nil || logText.unicodeScalars.count > 100000 || goal.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 || goal.unicodeScalars.count > 3000)
                 }

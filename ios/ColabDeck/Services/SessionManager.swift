@@ -668,7 +668,7 @@ final class SessionManager: ObservableObject {
             let catModels = (await cReq)?.models ?? []
             guard nodeAttempt[id] == attempt, !Task.isCancelled else { return }
             let latency = max(1, Int(Date().timeIntervalSince(started) * 1000))
-            let activeJobs = jobs.filter { $0.status == "queued" || $0.status == "running" }.count
+            let activeJobs = jobs.filter { $0.status == "queued" || $0.status == "running" }.count + (h.activeAgentRuns ?? 0)
             let catLLMs = catModels.filter { $0.category == .llm && $0.installed }.map(\.id)
             let healthLLMs = h.installedModels.filter { !isKnownVideoModel($0) }
             var seen = Set<String>()
@@ -795,7 +795,7 @@ final class SessionManager: ObservableObject {
                 }
                 return gpu.vramTotalGB
             }()
-            let pActive = activeServerJobs.filter { $0.status == "queued" || $0.status == "running" }.count
+            let pActive = activeServerJobs.filter { $0.status == "queued" || $0.status == "running" }.count + (health?.activeAgentRuns ?? 0)
             list.append(CandidateNode(
                 id: nil,
                 name: "الخادم الرئيسي",
@@ -847,7 +847,7 @@ final class SessionManager: ObservableObject {
     }
 
     func client(for taskKind: NodeTaskKind, preferredModel: String? = nil, recordLog: Bool = true) -> (client: ColabAPIClient, nodeName: String, nodeID: UUID?)? {
-        let candidates = activeCandidateNodes()
+        var candidates = activeCandidateNodes()
         if preferredModel?.hasPrefix("distributed:") == true {
             guard let main = candidates.first(where: { $0.isPrimary }) else { return nil }
             return (main.client, main.name, main.id)
@@ -869,6 +869,10 @@ final class SessionManager: ObservableObject {
             return c.installedModels.contains { normalizedTag($0) == target }
         }
 
+        if normPreferred != nil && (taskKind == .agent || taskKind == .chat) {
+            let matching = candidates.filter(hasModel)
+            if !matching.isEmpty { candidates = matching }
+        }
         let chosen: CandidateNode
         let reason: String
 
@@ -933,6 +937,16 @@ final class SessionManager: ObservableObject {
             }
         }
         return (chosen.client, chosen.name, chosen.id)
+    }
+
+    func client(forWorkspaceID workspaceID: String) -> ColabAPIClient? {
+        let matches = activeCandidateNodes().filter { candidate in
+            if candidate.isPrimary { return health?.workspaceID == workspaceID }
+            guard let id = candidate.id else { return false }
+            return nodeStates[id]?.health?.workspaceID == workspaceID
+        }
+        // Never choose between two processes claiming one persisted workspace.
+        return matches.count == 1 ? matches[0].client : nil
     }
 
     func routedClient(for taskKind: NodeTaskKind, preferredModel: String? = nil, recordLog: Bool = true) -> ColabAPIClient? {

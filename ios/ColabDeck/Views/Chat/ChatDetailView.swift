@@ -1421,6 +1421,16 @@ struct ChatDetailView: View {
                         DevelopmentProgress(run: run, client: supervisorRunClient, instruction: $nextInstruction)
                             .id(run.runID)
                     }
+                    if let budget = run.tokenBudget, let used = run.tokensUsed {
+                        Text("التوكنز: \(used) / \(budget)").font(.caption.monospacedDigit())
+                        ProgressView(value: Double(min(used, budget)), total: Double(max(1, budget)))
+                        if (run.tokenEstimatedCalls ?? 0) > 0 { Text("يتضمن حجوزات تقديرية.").font(.caption2) }
+                        if run.status == "paused", budget < 1000000 {
+                            Button("زيادة الميزانية واستكمال (+32k بحد أقصى)") {
+                                Task { await changeSupervisor(run, addTokens: min(32000, 1000000 - budget)) }
+                            }.buttonStyle(.bordered).disabled(supervisorApprovalBusy)
+                        }
+                    }
                     if let lastStep = run.steps.last {
                         Text("\(lastStep.arabicRole): \(lastStep.message)")
                             .font(.caption2)
@@ -1602,7 +1612,7 @@ struct ChatDetailView: View {
         return run.runID
     }
 
-    private func beginDevelopment(_ goal: String, _ steps: Int, _ sendToken: Bool, _ log: String?, _ prior: String?) {
+    private func beginDevelopment(_ goal: String, _ steps: Int, _ sendToken: Bool, _ log: String?, _ prior: String?, _ tokenBudget: Int) {
         guard let api = session.client, !hasPendingRun else { return }
         if (sendToken || log != nil) && !api.permitsDevelopmentToken {
             errorMessage = "اتصل بخادم HTTPS قبل إرسال سجل أو مفتاح GitHub."
@@ -1627,7 +1637,7 @@ struct ChatDetailView: View {
                 let run = try await api.startAgentRun(goal: goal, model: model, mode: .orchestrator,
                     enabledSkills: [], enabledTools: [], requireApproval: true, githubToken: token,
                     maxSteps: steps, development: true, autoECCGuardrails: autoECCGuardrails,
-                    buildLog: log, priorRunID: prior)
+                    buildLog: log, priorRunID: prior, tokenBudget: tokenBudget)
                 startingDevelopment = false
                 supervisorDecision = decision
                 supervisorRun = run
@@ -1756,13 +1766,14 @@ struct ChatDetailView: View {
     private struct RunBookmark: Codable {
         let id: String
         let host: String
+        let workspaceID: String?
         let decision: ChatRouteDecision
     }
 
     private var runStorageKey: String { "deck.supervisor." + conversation.id.uuidString }
 
     private func rememberRun(_ run: AgentRunResponse, decision: ChatRouteDecision, api: ColabAPIClient) {
-        let bookmark = RunBookmark(id: run.runID, host: api.baseURLString, decision: decision)
+        let bookmark = RunBookmark(id: run.runID, host: api.baseURLString, workspaceID: run.workspaceID, decision: decision)
         do { UserDefaults.standard.set(try JSONEncoder().encode(bookmark), forKey: runStorageKey) }
         catch { errorMessage = error.localizedDescription }
     }
@@ -1778,12 +1789,18 @@ struct ChatDetailView: View {
             UserDefaults.standard.removeObject(forKey: runStorageKey)
             return
         }
-        let api = session.client?.baseURLString == saved.host ? session.client :
-            session.poolNodes.first(where: { $0.isEnabled && ColabAPIClient.normalizeBaseURL($0.baseURL) == saved.host })
-                .flatMap { session.nodeClient(for: $0) }
+        let api: ColabAPIClient?
+        if let workspaceID = saved.workspaceID {
+            api = session.client(forWorkspaceID: workspaceID)
+        } else {
+            api = session.client?.baseURLString == saved.host ? session.client :
+                session.poolNodes.first(where: { $0.isEnabled && ColabAPIClient.normalizeBaseURL($0.baseURL) == saved.host })
+                    .flatMap { session.nodeClient(for: $0) }
+        }
         guard let api else { return }
         do {
             let restored = try await api.pollAgentRun(runID: saved.id)
+            guard saved.workspaceID == nil || restored.workspaceID == saved.workspaceID else { throw URLError(.cannotParseResponse) }
             supervisorDecision = saved.decision
             supervisorRunClient = api
             supervisorRun = restored
@@ -1811,18 +1828,22 @@ struct ChatDetailView: View {
         }
     }
 
-    @MainActor private func changeSupervisor(_ run: AgentRunResponse) async {
-        guard let api = supervisorRunClient, let decision = supervisorDecision, !supervisorApprovalBusy else { return }
+    @MainActor private func changeSupervisor(_ run: AgentRunResponse, addTokens: Int = 0) async {
+        guard let api = run.workspaceID.flatMap({ session.client(forWorkspaceID: $0) }) ?? supervisorRunClient,
+              let decision = supervisorDecision, !supervisorApprovalBusy else { return }
         supervisorApprovalBusy = true
         defer { supervisorApprovalBusy = false }
         do {
+            let checked = try await api.pollAgentRun(runID: run.runID)
+            guard run.workspaceID == nil || checked.workspaceID == run.workspaceID else { throw URLError(.cannotParseResponse) }
+            supervisorRunClient = api
             if run.status == "running" {
                 try await api.pauseAgentRun(runID: run.runID)
                 return
             }
             let next: AgentRunResponse
             if run.status == "paused" {
-                next = try await api.resumeAgentRun(runID: run.runID, instruction: run.mode == "develop" ? nextInstruction : nil)
+                next = try await api.resumeAgentRun(runID: run.runID, instruction: run.mode == "develop" ? nextInstruction : nil, addTokens: addTokens)
                 nextInstruction = ""
             }
             else { next = try await api.retryAgentRun(runID: run.runID) }
@@ -1887,16 +1908,27 @@ struct ChatDetailView: View {
         supervisorApprovalBusy = true
         defer { supervisorApprovalBusy = false }
         var note = ""
+        var usageTokens: Int?
         do {
             if approved && pending.tool == "gemini_request" {
-                guard expected != nil, let name = pending.args?["model"], run.model == "gemini:" + name,
+                guard expected != nil, let name = pending.args?["model"],
+                      [run.model, run.fallbackModel ?? ""].contains("gemini:" + name),
                       let key = KeychainHelper.load(account: GeminiClient.account),
                       let payload = pending.args?["messages"] else {
                     throw GeminiClient.Failure("راجع إعدادات Gemini قبل الإرسال.")
                 }
-                note = try await GeminiClient(key: key).agentReply(model: name, payload: payload)
+                let cap = (pending.args?["max_output_tokens"]).flatMap { Int($0) }
+                guard run.tokenBudget == nil || cap.map({ (1...4096).contains($0) }) == true else {
+                    throw GeminiClient.Failure("لم يتم تأكيد حد التوليد.")
+                }
+                if cap != nil, let actionID = expected {
+                    try await api.claimGeminiAction(runID: runID, actionID: actionID)
+                }
+                let reply = try await GeminiClient(key: key).agentReplyWithUsage(model: name, payload: payload, maxOutputTokens: cap)
+                note = reply.text
+                usageTokens = reply.totalTokens
             }
-            try await api.approveAgentAction(runID: runID, approved: approved, note: note, actionID: expected)
+            try await api.approveAgentAction(runID: runID, approved: approved, note: note, actionID: expected, usageTokens: usageTokens)
             if let cur = supervisorRun, cur.runID == runID {
                 supervisorRun = cur.clearingPendingAction()
             }
