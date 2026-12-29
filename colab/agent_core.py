@@ -600,10 +600,34 @@ When this subtask has evidence call task_done(summary). No claims of build or te
 A separate reviewer must approve the entire change set."""
 
 
+def _without_think_blocks(text):
+    # Consume each tag once; unmatched opening tags remain literal.
+    parts, cursor, opening = [], 0, None
+    for tag in re.finditer(r"</?think>", text, re.IGNORECASE):
+        if tag.group().startswith("</"):
+            if opening is not None:
+                parts.append(text[cursor:opening])
+                cursor = tag.end()
+                opening = None
+        elif opening is None:
+            opening = tag.start()
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def parse(text):
-    cleaned=re.sub(r"(?is)<think>.*?</think>","",str(text)).strip()
-    fence=re.search(r"```(?:json)?\s*(\{.*?\})\s*```",cleaned,re.DOTALL)
-    body=fence.group(1) if fence else re.sub(r"(?:^\x60{3}(?:json)?\s*)|(?:\s*\x60{3}$)","",cleaned).strip()
+    cleaned = _without_think_blocks(str(text)).strip()
+    # Find a candidate opener and its closing fence separately. Searching an
+    # unbounded lazy body at each opener can repeatedly rescan the same text.
+    opening = re.search(r"```(?:json)?\s*\{", cleaned)
+    closing = re.search(r"\}\s*```", cleaned[opening.end():]) if opening else None
+    if closing:
+        body = cleaned[opening.end()-1:opening.end()+closing.start()+1]
+    else:
+        body = cleaned
+        if body.startswith("```"):
+            body = body[3:].removeprefix("json")
+        body = body.removesuffix("```").strip()
     try:
         result=json.loads(body)
     except json.JSONDecodeError:

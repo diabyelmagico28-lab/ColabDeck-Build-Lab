@@ -202,6 +202,8 @@ class ColabAgentEndToEndTest(unittest.TestCase):
         cls.token = "test-secret-token-12345"
         cls.media_dir = Path(tempfile.mkdtemp(prefix="colabdeck_test_media_"))
         cls.workspace_dir = Path(tempfile.mkdtemp(prefix="colabdeck_test_ws_"))
+        cls.addClassCleanup(shutil.rmtree, cls.media_dir, ignore_errors=True)
+        cls.addClassCleanup(shutil.rmtree, cls.workspace_dir, ignore_errors=True)
         cls.ollama_state = MockOllamaState()
         cls.ollama_port = find_free_port()
         cls.ollama_server = ThreadingHTTPServer(
@@ -210,6 +212,17 @@ class ColabAgentEndToEndTest(unittest.TestCase):
         )
         cls.ollama_thread = threading.Thread(target=cls.ollama_server.serve_forever, daemon=True)
         cls.ollama_thread.start()
+        cls.addClassCleanup(cls.ollama_server.server_close)
+        cls.addClassCleanup(cls.ollama_server.shutdown)
+        # Probe the actual loopback connection, not a response mock. A blocked socket
+        # is an environment limitation, not a successful E2E run.
+        try:
+            with socket.create_connection(("127.0.0.1", cls.ollama_port), timeout=2):
+                pass
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) == 10013:
+                raise unittest.SkipTest("Windows environment denies loopback connections (WinError 10013)") from exc
+            raise
 
         os.environ["COLABDECK_TOKEN"] = cls.token
         os.environ["COLABDECK_OLLAMA_URL"] = f"http://127.0.0.1:{cls.ollama_port}"
@@ -232,24 +245,24 @@ class ColabAgentEndToEndTest(unittest.TestCase):
         cls.uvicorn_server = uvicorn.Server(config)
         cls.agent_thread = threading.Thread(target=cls.uvicorn_server.run, daemon=True)
         cls.agent_thread.start()
+        cls.addClassCleanup(cls._stop_agent)
 
+        last_error = None
         for _ in range(50):
             try:
                 status_code, _ = cls._request("GET", "/", auth=False)
                 if status_code == 200:
                     return
-            except Exception:
-                time.sleep(0.05)
-        raise RuntimeError("ColabDeck test server failed to start.")
+                last_error = RuntimeError(f"Unexpected readiness HTTP status: {status_code}")
+            except OSError as exc:
+                last_error = exc
+            time.sleep(0.05)
+        raise RuntimeError("ColabDeck test server failed to start.") from last_error
 
     @classmethod
-    def tearDownClass(cls) -> None:
+    def _stop_agent(cls) -> None:
         cls.uvicorn_server.should_exit = True
         cls.agent_thread.join(timeout=5)
-        cls.ollama_server.shutdown()
-        cls.ollama_server.server_close()
-        shutil.rmtree(cls.media_dir, ignore_errors=True)
-        shutil.rmtree(cls.workspace_dir, ignore_errors=True)
 
     @classmethod
     def _request(

@@ -69,13 +69,43 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.f.read_text(),"external")
 
     def test_restrict(self):
-        (self.root/"alias.py").symlink_to(self.f)
-        for name in ("../app.py","alias.py",".git/config",".github/workflows/a.yml","/tmp/file.py"):
+        alias = self.root / "alias.py"
+        alias.write_bytes(self.f.read_bytes())
+        original = Path.is_symlink
+        with patch.object(Path, "is_symlink", lambda item: item == alias or original(item)):
+            with self.assertRaisesRegex(ValueError, "Symlink excluded"):
+                self.project.path("alias.py", True)
+        for name in ("../app.py",".git/config",".github/workflows/a.yml","/tmp/file.py"):
             with self.assertRaises(ValueError):
                 self.project.path(name,True)
         for op in ("run_command","git_push","trigger_workflow","github_api"):
             with self.assertRaises(ValueError):
                 self.project.tool(op,{},self.ok)
+
+    def test_restrict_real_symlink(self):
+        try:
+            (self.root / "alias.py").symlink_to(self.f)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows does not grant real symlink creation")
+            raise
+        with self.assertRaisesRegex(ValueError, "Symlink excluded"):
+            self.project.path("alias.py", True)
+
+    def test_parse_model_json_and_malformed_delimiters(self):
+        expected = {"tool": "read_file", "args": {"path": "app.py"}}
+        payload = json.dumps(expected)
+        for reply in (payload, "<THINK>ignore {junk}</THINK>" + payload,
+                      "answer:\n```json\n" + payload + "\n```\ncomment",
+                      "<think>outer <think>inner</think>" + payload,
+                      "```json\n" + payload, "<think>" + payload,
+                      "```json\n" + payload + "\n```\ntrailing {comment}"):
+            with self.subTest(reply=reply):
+                self.assertEqual(core.parse(reply), expected)
+        for reply in ("<think>" * 20000, "```json {" * 20000,
+                      " " * 20000 + "not JSON", payload + payload):
+            with self.assertRaises(ValueError):
+                core.parse(reply)
 
     def run_script(self,script,approval=None):
         def responder(messages):

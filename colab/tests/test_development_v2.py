@@ -134,9 +134,11 @@ class DevelopmentTests(unittest.TestCase):
             root = Path(name) / "source"
             root.mkdir()
             f = root / "config.yaml"
-            f.write_text("name: demo\n")
+            f.write_bytes(b"name: demo\r\n")
             proj = core.Project(root)
-            before = f.read_text()
+            with self.assertRaises(ValueError):
+                proj.save("config.yaml", f.read_text(), "name: v1\n")
+            before = f.read_bytes().decode("utf-8")
             proj.save("config.yaml", before, "name: v1\n")
             snap = proj.tool("save_snapshot", {"label": "good"}, lambda *a: True)
             sid = snap["snapshot_id"]

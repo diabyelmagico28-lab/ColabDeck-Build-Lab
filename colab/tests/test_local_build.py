@@ -104,14 +104,77 @@ class LocalBuildTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 2)
             self.assertTrue((cache/"bin/tool").is_file())
 
+    def test_zip_fallback_and_unsafe_members(self):
+        entries = [("../escape", None), ("/absolute", None), ("sdk\\escape", None),
+                   ("sdk/link", 0o120777)]
+        for name, mode in entries:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                archive = root / "archive.zip"
+                with zipfile.ZipFile(archive, "w") as package:
+                    info = zipfile.ZipInfo(name)
+                    info.filename = name  # Preserve raw names even on Windows.
+                    if mode is not None:
+                        info.create_system = 3
+                        info.external_attr = mode << 16
+                    package.writestr(info, "unsafe")
+                with self.assertRaisesRegex(ValueError, "Unsafe SDK ZIP"):
+                    a._extract_sdk_zip(archive, root)
+                self.assertEqual(list(root.iterdir()), [archive])
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as package:
+            info = zipfile.ZipInfo("sdk/bin/tool")
+            info.create_system = 3
+            info.external_attr = 0o100755 << 16
+            package.writestr(info, "tool")
+        data = buf.getvalue()
+        cache = self.project / "fallback"
+        with patch.object(a.shutil, "which", return_value=None), patch.object(
+                a.urllib.request, "urlopen", return_value=io.BytesIO(data)):
+            a._install_build_archive(cache, "https://example.org/sdk.zip",
+                                     a.hashlib.sha256(data).hexdigest(), "sdk", "bin/tool")
+        tool = cache / "bin/tool"
+        self.assertEqual(tool.read_text(), "tool")
+        if a.os.name != "nt":
+            self.assertTrue(tool.stat().st_mode & 0o111)
+
     def test_no_symlink_artifact(self):
+        artifact = None
+        target = self.project / "lib/main.dart"
+        def stub(cmd, cwd, env, **kw):
+            nonlocal artifact
+            artifact = cwd / "app/build/outputs/apk/debug/app-debug.apk"
+            artifact.parent.mkdir(parents=True)
+            artifact.write_bytes(b"not published")
+        original = Path.resolve
+        def resolve(item, *args, **kwargs):
+            return target if artifact is not None and item == artifact else original(item, *args, **kwargs)
+        with patch.object(a, "_prepare_build_tools", return_value=("gradle", "flutter")), patch.object(
+                a, "_build_command", side_effect=stub), patch.object(Path, "resolve", resolve), patch.object(
+                a, "_inspect_mobile_artifact") as inspect:
+            job = self.start()
+            self.assertEqual((job["status"], job["progress"]), ("failed", 90))
+            inspect.assert_not_called()
+        self.assertFalse(a.STATE.media_index)
+
+    def test_real_symlink_artifact(self):
+        target = self.project / "lib/main.dart"
+        probe = self.project / "symlink-probe"
+        try:
+            probe.symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows does not grant real symlink creation")
+            raise
+        probe.unlink()
         def stub(cmd, cwd, env, **kw):
             out = cwd / "app/build/outputs/apk/debug/app-debug.apk"
             out.parent.mkdir(parents=True)
-            out.symlink_to(self.project/"lib/main.dart")
-        with patch.object(a, "_prepare_build_tools", return_value=("gradle", "flutter")), \
-                patch.object(a, "_build_command", side_effect=stub):
-            self.assertEqual(self.start()["status"], "failed")
+            out.symlink_to(target)
+        with patch.object(a, "_prepare_build_tools", return_value=("gradle", "flutter")), patch.object(
+                a, "_build_command", side_effect=stub):
+            job = self.start()
+            self.assertEqual((job["status"], job["progress"]), ("failed", 90))
         self.assertFalse(a.STATE.media_index)
 
     def test_tools_by_target(self):

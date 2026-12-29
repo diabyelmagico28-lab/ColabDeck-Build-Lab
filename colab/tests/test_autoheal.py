@@ -95,11 +95,29 @@ class AutoHealTests(unittest.TestCase):
             self.model.return_value = reply
             with self.assertRaises(a.HTTPException):
                 self.heal(max_attempts=1)
-        self.file.rename(self.root / "other")
-        self.file.symlink_to(self.root / "other")
+        self.model.return_value = self.reply()
+        original = Path.is_symlink
+        with patch.object(Path, "is_symlink", lambda item: item == self.file or original(item)):
+            with self.assertRaisesRegex(ValueError, "Symlink"):
+                a._heal_path("app/Main.swift")
+            with self.assertRaises(a.HTTPException):
+                self.heal(max_attempts=1)
+        self.assertIn("bad", self.file.read_text())
+
+    def test_real_symlink_boundary(self):
+        target = self.root / "other"
+        self.file.rename(target)
+        try:
+            self.file.symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows does not grant real symlink creation")
+            raise
+        with self.assertRaisesRegex(ValueError, "Symlink"):
+            a._heal_path("app/Main.swift")
         with self.assertRaises(a.HTTPException):
-            self.heal()
-        self.assertIn("bad", (self.root / "other").read_text())
+            self.heal(max_attempts=1)
+        self.assertIn("bad", target.read_text())
 
     def test_zip_slip(self):
         snap = a._create_workspace_snapshot("app")

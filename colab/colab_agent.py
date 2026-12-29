@@ -51,8 +51,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import stat
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Generator, List, Literal, Optional, Tuple
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
@@ -11086,6 +11087,34 @@ class LocalBuildRequest(BaseModel):
 _BUILD_SLOT = threading.BoundedSemaphore(1)
 
 
+def _extract_sdk_zip(archive: Path, root: Path) -> None:
+    """Portable fallback for a digest-verified vendor ZIP when unzip is absent."""
+    with zipfile.ZipFile(archive) as package:
+        total = 0
+        for member in package.infolist():
+            path = PurePosixPath(member.filename)
+            mode = member.external_attr >> 16
+            kind = stat.S_IFMT(mode)
+            if (not path.parts or path.is_absolute() or ".." in path.parts
+                    or "\\" in member.orig_filename or ":" in member.orig_filename or "\x00" in member.orig_filename
+                    or kind not in (0, stat.S_IFREG, stat.S_IFDIR)):
+                raise ValueError("Unsafe SDK ZIP member")
+            total += member.file_size
+            if total > 12 * 1024**3:
+                raise ValueError("Expanded SDK size limit")
+            target = root.joinpath(*path.parts)
+            if target.is_symlink() or root.resolve() not in target.resolve().parents:
+                raise ValueError("Unsafe SDK ZIP destination")
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with package.open(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                if os.name != "nt":
+                    target.chmod(0o755 if mode & 0o111 else 0o644)
+
+
 def _install_build_archive(dest: Path, url: str, digest: str, folder: str, executable: str):
     if (dest / executable).is_file() and (dest / ".colabdeck-version").is_file():
         if (dest / ".colabdeck-version").read_text() == digest:
@@ -11103,8 +11132,11 @@ def _install_build_archive(dest: Path, url: str, digest: str, folder: str, execu
         if sha.hexdigest() != digest:
             raise ValueError("SDK checksum")
         # Only the fixed, digest-verified vendor distributions below reach extraction.
-        cmd = ["unzip", "-q", str(archive)] if url.endswith(".zip") else ["tar", "--no-same-owner", "-xf", str(archive)]
-        subprocess.run(cmd, check=True, cwd=tmp, timeout=600, stderr=subprocess.DEVNULL)
+        if url.endswith(".zip") and not shutil.which("unzip"):
+            _extract_sdk_zip(archive, Path(tmp))
+        else:
+            cmd = ["unzip", "-q", str(archive)] if url.endswith(".zip") else ["tar", "--no-same-owner", "-xf", str(archive)]
+            subprocess.run(cmd, check=True, cwd=tmp, timeout=600, stderr=subprocess.DEVNULL)
         unpacked = Path(tmp) / folder
         if not (unpacked / executable).is_file():
             raise ValueError("Missing SDK executable")
