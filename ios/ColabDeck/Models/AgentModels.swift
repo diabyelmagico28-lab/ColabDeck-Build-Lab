@@ -645,6 +645,14 @@ struct StoreMetadataDraft: Codable {
     var keywords_ar = ""
 }
 
+struct BackendKitResult: Decodable {
+    let status: String
+    let output_dir: String
+    let files: [String]
+    let provider: String
+    let platform: String
+}
+
 struct StoreKitResult: Decodable {
     struct PermissionFile: Decodable {
         let file: String

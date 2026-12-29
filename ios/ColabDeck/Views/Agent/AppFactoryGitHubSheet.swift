@@ -63,6 +63,13 @@ struct AppFactoryGitHubSheet: View {
     @State private var storeResult: StoreKitResult?
     @State private var runMobSF = false
 
+    @State private var backendProvider = "firebase"
+    @State private var backendPush = false
+    @State private var backendPurchases = false
+    @State private var backendOpenAPI = ""
+    @State private var showOpenAPIImporter = false
+    @State private var backendKitResult: BackendKitResult?
+
     // GitHub state
     @State private var repos: [GitHubRepoItem] = []
     @State private var selectedRepo: GitHubRepoItem?
@@ -273,6 +280,7 @@ struct AppFactoryGitHubSheet: View {
             }
 
             screenshotStoreSection
+            backendKitSection
 
             localBuildSection
 
@@ -712,6 +720,73 @@ struct AppFactoryGitHubSheet: View {
                 }
             }
         }
+    }
+
+    private var backendKitSection: some View {
+        Section("Backend Templates") {
+            Picker("Auth + Database", selection: $backendProvider) {
+                Text("Firebase Auth + Firestore").tag("firebase")
+                Text("Supabase Auth + Database").tag("supabase")
+                Text("بدون Auth / Database").tag("none")
+            }
+            Toggle("Push Notifications (FCM)", isOn: $backendPush)
+            Toggle("In-App Purchase", isOn: $backendPurchases)
+            Button {
+                showOpenAPIImporter = true
+            } label: {
+                Label(backendOpenAPI.isEmpty ? "استيراد OpenAPI 3.x JSON" : "تغيير ملف OpenAPI", systemImage: "doc.badge.plus")
+            }
+            .fileImporter(isPresented: $showOpenAPIImporter, allowedContentTypes: [.json]) { result in
+                do {
+                    let url = try result.get()
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let values = try url.resourceValues(forKeys: [.fileSizeKey])
+                    guard let size = values.fileSize, size <= 500_000 else {
+                        throw GeminiClient.Failure("ملف OpenAPI أكبر من 500 KB.")
+                    }
+                    let data = try Data(contentsOf: url)
+                    guard data.count <= 500_000, let text = String(data: data, encoding: .utf8) else {
+                        throw GeminiClient.Failure("استخدم OpenAPI JSON بترميز UTF-8.")
+                    }
+                    backendOpenAPI = text
+                    backendKitResult = nil
+                } catch { errorMessage = error.localizedDescription }
+            }
+            if !backendOpenAPI.isEmpty {
+                Text("OpenAPI: \(backendOpenAPI.utf8.count) bytes").font(.caption)
+                Button("إزالة ملف OpenAPI", role: .destructive) {
+                    backendOpenAPI = ""
+                    backendKitResult = nil
+                }
+            }
+            Text("القوالب تُحفظ منفصلة داخل Workspace، بدون تفعيل مزود أو تثبيت SDK أو تشغيل Build.")
+                .font(.caption)
+            Button("توليد Backend Kit") { Task { await prepareBackendKit() } }
+                .disabled(factoryAPI == nil || subdir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          (backendProvider == "none" && !backendPush && !backendPurchases && backendOpenAPI.isEmpty))
+            if let result = backendKitResult {
+                Text("Draft: \(result.output_dir)").font(.caption).textSelection(.enabled)
+                ForEach(result.files, id: \.self) { Text($0).font(.caption2) }
+                Text("راجع README واضبط مفاتيح المشروع وإعدادات المتاجر واختبرها يدويًا قبل الدمج.")
+                    .font(.caption)
+            }
+        }
+        .disabled(isWorking)
+    }
+
+    private func prepareBackendKit() async {
+        guard let api = factoryAPI else { return }
+        isWorking = true
+        errorMessage = nil
+        backendKitResult = nil
+        defer { isWorking = false }
+        do {
+            backendKitResult = try await api.prepareBackendKit(
+                subdir: subdir.trimmingCharacters(in: .whitespacesAndNewlines), platform: platform,
+                provider: backendProvider, push: backendPush, purchases: backendPurchases,
+                openAPIJSON: backendOpenAPI.isEmpty ? nil : backendOpenAPI)
+        } catch { errorMessage = error.localizedDescription }
     }
 
     private var screenshotStoreSection: some View {

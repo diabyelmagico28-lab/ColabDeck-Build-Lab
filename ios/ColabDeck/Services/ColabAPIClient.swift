@@ -910,6 +910,24 @@ final class ColabAPIClient {
     }
 
 
+    func prepareBackendKit(subdir: String, platform: String, provider: String,
+                           push: Bool, purchases: Bool, openAPIJSON: String?) async throws -> BackendKitResult {
+        struct Payload: Encodable {
+            let subdir: String
+            let platform: String
+            let provider: String
+            let push: Bool
+            let purchases: Bool
+            let openapi_json: String?
+        }
+        let body = try JSONEncoder().encode(Payload(subdir: subdir, platform: platform, provider: provider,
+            push: push, purchases: purchases, openapi_json: openAPIJSON))
+        let request = try makeRequest(path: "/api/app/backend-kit", method: "POST", body: body, timeoutInterval: 60)
+        let (data, response) = try await session.data(for: request)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(BackendKitResult.self, from: data)
+    }
+
     func verifyAppProject(subdir: String? = nil) async throws -> AppVerifyResponse {
         struct Payload: Encodable { let subdir: String? }
         let body = try JSONEncoder().encode(Payload(subdir: subdir))

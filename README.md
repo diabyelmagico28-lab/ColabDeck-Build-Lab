@@ -91,3 +91,16 @@ python3 -m unittest discover -s colab/tests -v
   Configure COLABDECK_MOBSF_API_KEY as a private environment variable before starting the server;
   do not expose the MobSF instance publicly. No instance is started automatically, and no artifact
   is sent unless MobSF is selected. The UI shows scan status and the returned security score if present.
+
+## App Factory — Backend Kit (Phase 7)
+
+Choose Firebase or Supabase, optional FCM and non-consumable purchases, and/or
+import an OpenAPI 3.0/3.1 JSON file. Backend Kit creates a separate draft folder
+in the workspace containing source templates and setup instructions, without
+overwriting the app, deploying cloud resources, or installing mobile SDKs.
+Firebase/Supabase templates include a FastAPI email/password and per-user records
+service, access/refresh tokens, Firestore rules or Supabase RLS SQL, and mobile
+REST clients. OpenAPI clients generate operation wrappers for JSON requests with
+user-selected HTTPS base URLs; server URLs and remote schema references are never
+used or fetched. FCM and purchase templates require explicit user configuration,
+store accounts, real device tests, and app-specific durable entitlement delivery.

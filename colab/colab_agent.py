@@ -61,9 +61,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse, Response
 from starlette.background import BackgroundTask
 if __package__:
-    from . import agent_core
+    from . import agent_core, backend_templates
 else:
     import agent_core
+    import backend_templates
 from PIL import Image, ImageDraw, ImageEnhance, ImageOps
 from pydantic import BaseModel, Field
 
@@ -1062,6 +1063,15 @@ class StoreKitRequest(BaseModel):
     keywords_ar: str = Field(max_length=100)
     screenshot_b64: Optional[str] = Field(default=None, max_length=12_000_000)
 
+
+
+class BackendKitRequest(BaseModel):
+    subdir: str = Field(min_length=1, max_length=200)
+    platform: Literal["ios_ipa", "android_apk", "flutter", "both"]
+    provider: Literal["firebase", "supabase", "none"] = "firebase"
+    push: bool = False
+    purchases: bool = False
+    openapi_json: Optional[str] = Field(default=None, max_length=500_000)
 
 
 class AppVerifyRequest(BaseModel):
@@ -10059,6 +10069,28 @@ def store_kit_endpoint(req: StoreKitRequest) -> Dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+
+
+@app.post("/api/app/backend-kit", dependencies=[Depends(verify_token)])
+def backend_kit_endpoint(req: BackendKitRequest) -> Dict[str, Any]:
+    try:
+        root = _safe_workspace_path(req.subdir)
+        if root == WORKSPACE_DIR.resolve() or not root.is_dir():
+            raise ValueError("Select an existing project directory.")
+        # A kit is a separate draft; never overwrite the project or edit dependency manifests.
+        files = backend_templates.create_kit(req.platform, req.provider, req.push,
+                                             req.purchases, req.openapi_json)
+        output = "backend-kits/" + uuid.uuid4().hex
+        dest = _safe_workspace_path(output)
+        dest.mkdir(parents=True, exist_ok=False, mode=0o700)
+        for relative, content in files.items():
+            target = _safe_workspace_path(output + "/" + relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        return {"status": "draft", "output_dir": output, "files": sorted(files),
+                "provider": req.provider, "platform": req.platform}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/app/verify", dependencies=[Depends(verify_token)])
