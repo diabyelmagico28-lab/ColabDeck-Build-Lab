@@ -1,0 +1,238 @@
+name: Build ColabDeck IPA
+
+on:
+  push:
+    branches:
+      - main
+      - "build/**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner pool"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  test-colab-agent:
+    name: Test Colab Agent & Launchers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install minimal runtime dependencies
+        run: |
+          python3 -m pip install --only-binary :all: fastapi==0.170.3 uvicorn==0.58.0 pydantic==2.14.4 pillow==13.0.0
+
+      - name: Compile Python launchers and agent
+        run: python3 -m py_compile colab/colab_agent.py colab/agent_core.py colab/build_notebook.py colab/start_server.py colab/rpc_worker.py
+
+      - name: Run Colab agent end-to-end tests
+        run: python3 -m unittest discover -s colab/tests -v
+
+      - name: Validate Colab & Kaggle launcher notebooks byte-for-byte
+        run: |
+          python3 - <<'PY'
+          import base64, json, re, zlib
+          from pathlib import Path
+
+          payloads = {
+              "CORE_B64": Path("colab/agent_core.py").read_bytes(),
+              "AGENT_B64": Path("colab/colab_agent.py").read_bytes(),
+              "CATALOG_B64": Path("colab/model_catalog.json").read_bytes(),
+              "WORKER_B64": Path("colab/rpc_worker.py").read_bytes(),
+          }
+          for nb_name in ("colab/ColabDeck_Launcher.ipynb", "colab/Kaggle_Launcher.ipynb"):
+              nb = json.loads(Path(nb_name).read_text(encoding="utf-8"))
+              assert nb["nbformat"] == 4, f"{nb_name}: nbformat must be 4"
+              assert nb["metadata"].get("accelerator") == "GPU", f"{nb_name}: GPU accelerator missing"
+              src = "".join(nb["cells"][1]["source"])
+              for key, expected in payloads.items():
+                  match = re.search(rf'{key}\s*=\s*"([^"]+)"', src)
+                  assert match, f"{nb_name}: {key} missing"
+                  decoded = zlib.decompress(base64.b64decode(match.group(1)))
+                  assert decoded == expected, f"{nb_name}: {key} mismatch"
+              compile(src, nb_name, "exec")
+              print(f"{nb_name} verified byte-for-byte (4 payloads) & syntax OK")
+          PY
+
+  build-ios-ipa:
+    name: Build Unsigned iOS IPA
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && contains(github.event.head_commit.message, '[build ipa]'))
+    permissions:
+      contents: write
+    needs: test-colab-agent
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Install XcodeGen (prebuilt binary)
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o /tmp/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  /tmp/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen_dist
+          XCODEGEN_BIN="$(find /tmp/xcodegen_dist -type f -name xcodegen -perm +111 | head -n 1)"
+          test -n "$XCODEGEN_BIN"
+          echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
+          "$XCODEGEN_BIN" --version
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Check SwiftData reply history and YouTube calculations
+        working-directory: ios
+        run: |
+          swiftc -target "$(uname -m)-apple-macosx14.0" ColabDeck/Models/{ChatPersistence,ReplyArchive}.swift ColabDeck/Services/DeckContext.swift Tests/ReplyChecks.swift -o /tmp/check-replies
+          /tmp/check-replies
+          swiftc -target "$(uname -m)-apple-macosx14.0" ColabDeck/Services/TubeClient.swift Tests/TubeReportChecks.swift -o /tmp/check-youtube
+          /tmp/check-youtube
+
+      - name: Check Gemini transport and stream fixtures without credentials
+        working-directory: ios
+        run: |
+          swiftc -target "$(uname -m)-apple-macosx14.0" ColabDeck/Models/{AIModel,SessionModels}.swift ColabDeck/Services/GeminiClient.swift Tests/GeminiChecks.swift -o /tmp/check-gemini
+          /tmp/check-gemini
+
+      - name: Verify migration from the pre-history SwiftData schema
+        working-directory: ios
+        run: |
+          scratch="$(mktemp -d)"
+          git show f87e224836ca438369f21b357a99092923174243:ios/ColabDeck/Models/ChatPersistence.swift > "$scratch/ChatPersistence.swift"
+          flags=(-target "$(uname -m)-apple-macosx14.0" -module-name ColabDeck)
+          swiftc "${flags[@]}" -D LEGACY "$scratch/ChatPersistence.swift" Tests/MigrationChecks.swift -o "$scratch/seed"
+          "$scratch/seed" "$scratch/chat.store"
+          swiftc "${flags[@]}" ColabDeck/Models/ChatPersistence.swift Tests/MigrationChecks.swift -o "$scratch/migrate"
+          "$scratch/migrate" "$scratch/chat.store"
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build Release device app (unsigned)
+        run: |
+          xcodebuild \
+            -project ios/ColabDeck.xcodeproj \
+            -scheme ColabDeck \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package ColabDeck.ipa
+        run: |
+          APP_PATH="ios/build/Build/Products/Release-iphoneos/ColabDeck.app"
+          test -d "$APP_PATH"
+          rm -rf ipa_staging ColabDeck.ipa
+          mkdir -p ipa_staging/Payload
+          cp -R "$APP_PATH" ipa_staging/Payload/
+          rm -rf ipa_staging/Payload/ColabDeck.app/_CodeSignature
+          cd ipa_staging && zip -r -y ../ColabDeck.ipa Payload && cd ..
+          unzip -l ColabDeck.ipa | head -n 40
+          ls -lh ColabDeck.ipa
+
+      - name: Upload ColabDeck IPA artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ColabDeck-iOS-IPA
+          path: ColabDeck.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update GitHub Release & SideStore apps.json on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.lstrip("v") or "3.2.0"
+          ipa_path = Path("ColabDeck.ipa")
+          ipa_bytes = ipa_path.read_bytes()
+          ipa_size = len(ipa_bytes)
+          ipa_sha256 = hashlib.sha256(ipa_bytes).hexdigest()
+          download_url = f"https://github.com/{repo}/releases/download/{tag}/ColabDeck.ipa"
+          icon_url = f"https://raw.githubusercontent.com/{repo}/{tag}/ios/ColabDeck/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          date_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+          source = {
+              "name": "ColabDeck Source",
+              "identifier": "com.colabdeck.source",
+              "subtitle": "Local AI Models, 2.5D Studio & Multi-Agent Controller for iOS",
+              "sourceURL": f"https://github.com/{repo}/releases/latest/download/apps.json",
+              "apps": [
+                  {
+                      "name": "ColabDeck",
+                      "bundleIdentifier": "com.colabdeck.buildlab",
+                      "developerName": "ColabDeck",
+                      "subtitle": "GPU AI Store, 2.5D Video Studio & Multi-Agent",
+                      "localizedDescription": "Control Google Colab, Kaggle (T4 x2), or local GPU servers directly from iPhone with chat, 2.5D video studio, skills, and multi-agent tools.",
+                      "iconURL": icon_url,
+                      "tintColor": "#06B6D4",
+                      "beta": False,
+                      "versions": [
+                          {
+                              "version": version,
+                              "date": date_str,
+                              "localizedDescription": f"ColabDeck {tag} unsigned release for AltStore / SideStore / TrollStore.",
+                              "downloadURL": download_url,
+                              "size": ipa_size,
+                              "sha256": ipa_sha256,
+                              "minOSVersion": "17.0",
+                          }
+                      ],
+                      "appPermissions": {
+                          "entitlements": [],
+                          "privacy": {
+                              "NSCameraUsageDescription": "Scan pairing QR codes from ColabDeck launcher.",
+                              "NSPhotoLibraryAddUsageDescription": "Save generated 2.5D videos to Photos.",
+                              "NSLocalNetworkUsageDescription": "Connect to local GPU servers running start_server.py on your Wi-Fi network.",
+                          },
+                      },
+                  }
+              ],
+          }
+          Path("apps.json").write_text(json.dumps(source, ensure_ascii=False, indent=2), encoding="utf-8")
+          print("Generated apps.json OK (sha256=" + ipa_sha256[:12] + "...)")
+          PY
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" ColabDeck.ipa apps.json --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" ColabDeck.ipa apps.json \
+              --title "ColabDeck ${GITHUB_REF_NAME}" \
+              --notes "Automated unsigned iOS IPA build with SideStore/AltStore apps.json source for sideloading. Note: direct apps.json URLs require a public repository or public hosting." \
+              --generate-notes
+          fi

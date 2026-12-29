@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+.pytest_cache/
+
+# Temporary media & logs
+/tmp/colabdeck_media/
+*.log
+*.mp4
+*.gif
+
+# Xcode / iOS
+ios/*.xcodeproj/
+ios/*.xcworkspace/
+ios/build/
+ios/DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.moved-aside
+*.xcuserstate
+*.xcuserdatad/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local credentials and signing material
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.p8
+*.mobileprovision
+*.jks
+*.keystore
+*service-account*.json

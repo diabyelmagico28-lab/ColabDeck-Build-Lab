@@ -1,0 +1,2063 @@
+import AVFoundation
+import PhotosUI
+import SwiftData
+import SwiftUI
+import UIKit
+
+struct ChatDetailView: View {
+    @AppStorage("deck.autoECCGuardrails") private var autoECCGuardrails = true
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @EnvironmentObject var session: SessionManager
+    @Bindable var conversation: ChatConversation
+
+    @Binding var selectedTab: Int
+    @Binding var drawer: Bool
+    @Binding var isStreaming: Bool
+    let startNew: () -> Void
+    let openBranch: (ChatConversation) -> Void
+    let more: Bool
+    @AppStorage("deck.gemini.catalog") private var geminiCatalog = ""
+    @AppStorage("deck.gemini.confirmEachSend") private var confirmEachGeminiSend = false
+    @AppStorage("deck.supervisor.mode") private var supervisorModeRaw = ChatSupervisorMode.autoExecute.rawValue
+    private var supervisorMode: ChatSupervisorMode {
+        ChatSupervisorMode(rawValue: supervisorModeRaw) ?? .autoExecute
+    }
+    private var googleModels: [String] {
+        geminiCatalog.split(separator: "\n").map(String.init).filter(GeminiClient.valid)
+    }
+
+    private func useAgent() {
+        guard !isStreaming else { return }
+        voice.stopAll()
+        composing = false
+        stageDraft()
+        flushDraft()
+        let model = conversation.geminiModel.map { "gemini:" + $0 } ?? conversation.modelID
+        session.workDraft = SessionManager.WorkDraft(model: model, text: inputText)
+        selectedTab = 3
+    }
+
+    @State private var showGemini = false
+    @State private var choosingModel = false
+    @State private var channelText = ""
+    @State private var channelOpen = false
+    @State private var webTask = false
+    @State private var webTaskGoal = ""
+    @State private var webTaskInitialURL: String? = nil
+    @State private var webReference = false
+    @State private var showGPUDashboardSheet = false
+    @State private var showMemorySheet = false
+    @State private var showPluginsSheet = false
+    @State private var selectPhoto = false
+    @FocusState private var composing: Bool
+    @State private var confirmGoogle = false
+    @State private var cloudAction: (() -> Void)?
+    private var cloud: Bool { conversation.geminiModel != nil }
+    private var connected: Bool { cloud || session.connectionState.isConnected || session.connectedNodeCount > 0 }
+    private var chatModels: [String] {
+        var list = session.connectionState.isConnected ? session.installedLLMModels : []
+        for node in session.nodeStates.values where node.status.isConnected {
+            for model in node.installedLLMModels where !model.hasPrefix("distributed:") && !list.contains(model) { list.append(model) }
+        }
+        return list
+    }
+    private var available: Bool { cloud || session.installedLLMModels.contains(conversation.modelID) || (!conversation.modelID.hasPrefix("distributed:") && session.nodeStates.values.contains { $0.status.isConnected && $0.installedLLMModels.contains(conversation.modelID) }) }
+    private var providerTitle: String { conversation.geminiModel ?? (connected ? conversation.modelID : "ColabDeck") }
+
+    private func route(_ action: @escaping () -> Void) {
+        if cloud && confirmEachGeminiSend {
+            cloudAction = action
+            confirmGoogle = true
+        } else { action() }
+    }
+
+    @State private var history: [ReplySnapshot] = []
+    @State private var showHistory = false
+    @State private var streamQuestion: ChatMessageItem?
+    @Environment(\.scenePhase) private var phase
+    @Query(sort: \DeckEntry.created, order: .reverse) private var entries: [DeckEntry]
+    @Query private var projects: [DeckProject]
+    @StateObject private var voice = DeckVoice()
+    @State private var installedVoices: [AVSpeechSynthesisVoice] = []
+    @AppStorage("deck.voice.locale") private var language = "ar-EG"
+    @AppStorage("deck.voice.auto") private var autoSpeak = false
+    @AppStorage("deck.voice.rate") private var speechRate = 1.0
+    @AppStorage("deck.voice.identifier") private var voiceID = ""
+    @State private var workspaceOpen = false
+    @State private var seed = ""
+    @State private var searching = false
+    @State private var needle = ""
+    @State private var matchIndex = 0
+    @FocusState private var findFocus: Bool
+    @State private var restored = false
+    @State private var followReply = true
+    @State private var saveDraftTask: Task<Void, Never>?
+    @State private var showTube = false
+    @State private var inputText = ""
+    @State private var streamingText = ""
+    @State private var streamingTask: Task<Void, Never>?
+    @State private var activeStreamToken: UUID?
+    @State private var activeChatClient: ColabAPIClient?
+    @State private var currentRequestID: String?
+    @State private var lastScrollTime: Date = .distantPast
+    @State private var showSystemPromptSheet = false
+    @State private var errorMessage: String?
+    @State private var lastTokenUsage: String?
+    @State private var pickedPhotoItem: PhotosPickerItem?
+    @State private var attachedUIImage: UIImage?
+    @State private var attachedImageData: Data?
+    @State private var isProcessingImage = false
+    @State private var cachedExportText = ""
+    // Smart Chat Supervisor Agent state
+    @State private var editProposal: BrowserProposal?
+    @State private var selectedHost = "auto"
+    @AppStorage("deck.localSupervisor") private var localSupervisor = true
+    @State private var supervisorDecision: ChatRouteDecision?
+    @State private var supervisorRun: AgentRunResponse?
+    @State private var supervisorRunClient: ColabAPIClient?
+    @State private var supervisorRunNodeName: String?
+    @State private var supervisorPollTask: Task<Void, Never>?
+    @State private var supervisorApprovalBusy = false
+    @State private var supervisorPromptText = ""
+    @State private var showDevelopment = false
+    @State private var developmentGoal = ""
+    @State private var nextInstruction = ""
+    @State private var startingDevelopment = false
+    private var developmentModel: String {
+        conversation.geminiModel.map { "gemini:" + $0 } ?? conversation.modelID
+    }
+    private var hasPendingRun: Bool {
+        if startingDevelopment { return true }
+        guard let run = supervisorRun else { return false }
+        return ["queued","running","awaiting_approval","paused"].contains(run.status)
+    }
+
+    private var sortedMessages: [ChatMessageItem] {
+        conversation.messages.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    private var selectedModelSupportsVision: Bool {
+        if cloud { return true }
+        if let entry = session.catalog.first(where: { $0.id == conversation.modelID || $0.repoOrTag == conversation.modelID }) {
+            return entry.supportsVision
+        }
+        let lower = conversation.modelID.lowercased()
+        return lower.contains("vision") || lower.contains("gemma3") || lower.contains("llava") || lower.contains("minicpm-v") || lower.contains("qwen2.5vl")
+    }
+
+    private var installedVisionModelID: String? {
+        session.catalog.first(where: { $0.category == .llm && $0.installed && $0.supportsVision })?.id
+    }
+
+    private func buildMarkdownExportText() -> String {
+        var lines: [String] = ["# \(conversation.title)", "Model: `\(conversation.geminiModel ?? conversation.modelID)`", ""]
+        for msg in sortedMessages {
+            let speaker = msg.role == "user" ? "### أنت" : "### المساعد"
+            lines.append(speaker)
+            if let th = msg.thinking, !th.isEmpty {
+                lines.append("<details><summary>تفكير النموذج</summary>\n\n\(th)\n</details>\n")
+            }
+            lines.append(msg.content)
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private var conversationLayout: some View {
+        VStack(spacing: 0) {
+            if !conversation.messages.isEmpty && !connected {
+                Button { selectedTab = 4 } label: {
+                    Label("المحادثة محفوظة · اتصل لاستكمالها", systemImage: "bolt.horizontal.circle")
+                        .font(.footnote).padding(10)
+                }
+            }
+            if searching { searchBar }
+            if conversation.messages.isEmpty {
+                GeometryReader { bounds in
+                    ScrollView {
+                        welcome.padding(.horizontal, 30)
+                            .frame(maxWidth: .infinity, minHeight: bounds.size.height)
+                    }.scrollDismissesKeyboard(.interactively)
+                }
+            } else { transcript }
+            if let notice = voice.notice {
+                Button { voice.notice = nil } label: { Label(notice, systemImage: "xmark.circle").font(.footnote) }
+            }
+            supervisorStatusCard
+            attachmentPanel
+            composer
+                .onChange(of: inputText) { _, _ in stageDraft() }
+                .onChange(of: attachedImageData) { _, _ in stageDraft() }
+                .onChange(of: phase) { _, p in if p != .active { checkpoint(); flushDraft() }; if p == .background { voice.stopAll() } }
+                .onDisappear { voice.stopAll(); checkpoint(); flushDraft(); supervisorPollTask?.cancel(); supervisorPollTask = nil }
+                .onChange(of: pickedPhotoItem) { _, newItem in loadPhoto(newItem) }
+        }
+    }
+
+    private var conversationPickers: some View {
+        conversationLayout
+            .onChange(of: more) { _, visible in
+            if visible { voice.stopAll(); composing = false; flushDraft() }
+        }
+        .photosPicker(isPresented: $selectPhoto, selection: $pickedPhotoItem, matching: .images)
+        .sheet(isPresented: $channelOpen) { ChannelEditor(draft: channelText) }
+        .fullScreenCover(isPresented: $webTask, onDismiss: { webTaskGoal = ""; webTaskInitialURL = nil }) {
+            WebTask(goal: webTaskGoal.isEmpty ? inputText : webTaskGoal, model: conversation.geminiModel ?? conversation.modelID, google: cloud, initialURL: webTaskInitialURL)
+        }
+        .sheet(isPresented: $showGPUDashboardSheet) {
+            NavigationStack {
+                GPUDashboardView().environmentObject(session)
+                    .toolbar { Button("إغلاق") { showGPUDashboardSheet = false } }
+            }
+        }
+        .sheet(isPresented: $webReference) { WebReference(draft: $inputText) }
+        .background(toolsSheetsHost)
+    }
+
+    private var toolsSheetsHost: some View {
+        Color.clear
+            .sheet(isPresented: $showMemorySheet) {
+                MemoryAndPluginsSheet(initialTab: .memory, projectID: conversation.projectID?.uuidString)
+                    .environmentObject(session)
+            }
+            .sheet(isPresented: $showPluginsSheet) {
+                MemoryAndPluginsSheet(initialTab: .plugins, projectID: conversation.projectID?.uuidString)
+                    .environmentObject(session)
+            }
+    }
+
+    private var modelPresentation: some View {
+        conversationPickers
+            .sheet(isPresented: $choosingModel) {
+            DeckModelPicker(local: chatModels,
+                            google: googleModels,
+                            selected: conversation.geminiModel.map { "gemini:" + $0 } ?? conversation.modelID,
+                            select: choose, work: useAgent)
+        }
+        .sheet(isPresented: $showGemini) { GeminiSettings(chat: conversation) }
+        .alert("إرسال إلى Google Gemini؟", isPresented: $confirmGoogle) {
+            Button("إرسال") {
+                let action = cloudAction
+                cloudAction = nil
+                if cloud && !isStreaming { action?() }
+            }
+            Button("إلغاء", role: .cancel) { cloudAction = nil }
+        } message: {
+            Text("سيُرسل السؤال وسياق المحادثة وتعليماتها والمراجع المفعّلة والصورة المرفقة إن وُجدت إلى Google. قد تُحسب رسوم على مشروعك.")
+        }
+    }
+
+    private var conversationLifecycle: some View {
+        modelPresentation
+            .navigationTitle("")
+        .tint(.primary)
+        .onAppear {
+            restoreDraft()
+            updateModel()
+            installedVoices = AVSpeechSynthesisVoice.speechVoices()
+        }
+        .onChange(of: language) { _, _ in voice.stopAll(); voiceID = "" }
+        .onChange(of: session.installedLLMModels) { _, _ in updateModel() }
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            cachedExportText = buildMarkdownExportText()
+        }
+        .onChange(of: conversation.updatedAt) { _, _ in
+            if !isStreaming { cachedExportText = buildMarkdownExportText() }
+        }
+        .onChange(of: conversation.messages.count) { _, _ in
+            cachedExportText = buildMarkdownExportText()
+        }
+    }
+
+    private var supervisorPresentation: some View {
+        conversationLifecycle
+            .toolbar { chatToolbar }
+        .sensoryFeedback(.selection, trigger: conversation.modelID)
+        .sensoryFeedback(.selection, trigger: isStreaming)
+        .sensoryFeedback(.selection, trigger: supervisorApprovalBusy)
+        .sheet(item: $editProposal) { proposal in
+            BrowserReview(proposal: proposal) {
+                Task { await respondToSupervisorApproval(runID: proposal.runID, approved: true, expected: proposal.id) }
+            }
+        }
+        .sheet(isPresented: $showDevelopment) {
+            DevelopmentSheet(host: session.client?.baseURLString, model: developmentModel,
+                             hasToken: !session.githubToken.isEmpty, previous: previousDevelopmentID, start: beginDevelopment, goal: $developmentGoal)
+        }
+        .task(id: conversation.id) { await restoreSupervisor() }
+        .onChange(of: selectedHost) { _, value in
+            UserDefaults.standard.set(value, forKey: "deck.host." + conversation.id.uuidString)
+        }
+    }
+
+    var body: some View {
+        supervisorPresentation
+            .onChange(of: drawer) { _, open in if open { voice.stopAll() } }
+        .onChange(of: session.showColabOverlay) { _, open in if open { voice.stopAll() } }
+        .sheet(isPresented: $workspaceOpen) {
+            DeckWorkspace(chat: conversation, query: inputText, note: seed)
+        }
+        .sheet(isPresented: $showHistory) { ReplyHistory(versions: history) }
+        .sheet(isPresented: $showTube) {
+            TubeResearchSheet(draft: $inputText, chat: conversation)
+        }
+        .sheet(isPresented: $showSystemPromptSheet) { modelSettings }
+    }
+
+    private func restoreDraft() {
+        guard !restored else { return }
+        inputText = conversation.draftText ?? ""
+        attachedImageData = conversation.draftPhoto
+        if let photo = attachedImageData { attachedUIImage = UIImage(data: photo) }
+        restored = true
+    }
+
+    private func stageDraft() {
+        guard restored, !conversation.isDeleted else { return }
+        let value: String? = inputText.isEmpty ? nil : inputText
+        guard conversation.draftText != value || conversation.draftPhoto != attachedImageData else { return }
+        if conversation.modelContext == nil {
+            guard value != nil || attachedImageData != nil else { return }
+            modelContext.insert(conversation)
+        }
+        conversation.draftText = value
+        conversation.draftPhoto = attachedImageData
+        conversation.updatedAt = Date()
+        saveDraftTask?.cancel()
+        saveDraftTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            if !Task.isCancelled { flushDraft() }
+        }
+    }
+
+    private func flushDraft() {
+        saveDraftTask?.cancel()
+        saveDraftTask = nil
+        guard conversation.modelContext != nil, !conversation.isDeleted, modelContext.hasChanges else { return }
+        do { try modelContext.save() }
+        catch { session.statusBanner = "تعذّر حفظ المسودة. راجع مساحة الجهاز." }
+    }
+
+    private var project: DeckProject? { projects.first { $0.id == conversation.projectID } }
+    private var matches: [UUID] {
+        let term = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard searching, !term.isEmpty else { return [] }
+        return sortedMessages.filter { $0.content.localizedCaseInsensitiveContains(term) }.map(\.id)
+    }
+
+    private var searchBar: some View {
+        let count = matches.count
+        return HStack(spacing: 12) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("بحث في المحادثة", text: $needle).focused($findFocus)
+                .autocorrectionDisabled()
+                .onChange(of: needle) { _, _ in matchIndex = 0 }
+                .onSubmit { if count > 0 { matchIndex = (matchIndex + 1) % count } }
+            Text(count == 0 ? "0" : "\(matchIndex + 1)/\(count)").font(.caption.monospacedDigit())
+            Button { if count > 0 { matchIndex = (matchIndex + count - 1) % count } } label: {
+                Image(systemName: "chevron.up")
+            }.disabled(count == 0).accessibilityLabel("السابق")
+            Button { if count > 0 { matchIndex = (matchIndex + 1) % count } } label: {
+                Image(systemName: "chevron.down")
+            }.disabled(count == 0).accessibilityLabel("التالي")
+            Button { searching = false; needle = ""; matchIndex = 0 } label: { Image(systemName: "xmark") }
+                .accessibilityLabel("إغلاق البحث")
+        }.padding(12).background(Color(.secondarySystemBackground), in: Capsule())
+            .padding(.horizontal).onAppear { findFocus = true }
+    }
+
+    private func openWorkspace(_ initial: String = "") {
+        voice.stopAll()
+        seed = initial
+        workspaceOpen = true
+    }
+
+    @ViewBuilder private var chatTools: some View {
+        Button("بحث في المحادثة", systemImage: "magnifyingglass") { searching = true }
+        Button("الملفات والذاكرة", systemImage: "folder") { openWorkspace() }
+        Menu("الصوت") {
+            Picker("لغة الإملاء والقراءة", selection: $language) {
+                Text("العربية المصرية").tag("ar-EG")
+                Text("العربية").tag("ar-SA")
+                Text("Deutsch").tag("de-DE")
+                Text("English").tag("en-US")
+            }
+            Picker("سرعة القراءة", selection: $speechRate) {
+                ForEach([0.75, 1.0, 1.25, 1.5], id: \.self) { speed in
+                    Text(String(format: "%.3g×", speed)).tag(speed)
+                }
+            }
+            Picker("صوت الجهاز", selection: $voiceID) {
+                Text("تلقائي").tag("")
+                ForEach(installedVoices.filter {
+                    $0.language.prefix(2) == language.prefix(2)
+                }, id: \.identifier) { choice in
+                    Text(choice.name + " · " + choice.language).tag(choice.identifier)
+                }
+            }
+            Toggle("قراءة الردود تلقائيًا", isOn: $autoSpeak)
+        }
+    }
+
+    private var voiceButton: some View {
+        Button {
+            if voice.recording || voice.speaking || voice.authorizing { voice.stopAll() }
+            else { voice.notice = nil; voice.dictate($inputText, language: language, session: session) }
+        } label: {
+            Image(systemName: voice.recording || voice.speaking ? "stop.fill" : (voice.authorizing ? "hourglass" : "mic"))
+                .font(.title3).foregroundStyle(voice.recording ? Color.red : Color.primary)
+                .frame(width: 38, height: 40)
+        }.accessibilityLabel(voice.recording || voice.speaking ? "إيقاف الصوت" : "إملاء صوتي")
+    }
+
+    private var transcript: some View {
+        let messages = sortedMessages
+        let lastMessageID = messages.last?.id
+        let latestQuestion = messages.last(where: { $0.role == "user" })?.id
+        let found = matches
+        let target: UUID? = found.indices.contains(matchIndex) ? found[matchIndex] : nil
+        return ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 24) {
+                        ForEach(messages) { msg in
+                            chatRow(msg, isLastAssistant: msg.id == lastMessageID && msg.role == "assistant")
+                                .background(target == msg.id ? Color.yellow.opacity(0.22) : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 15))
+                                .id(msg.id)
+                            if msg.replyHistory != nil || msg.interruptedAnswer != nil {
+                                recoveryRow(msg, latest: msg.id == latestQuestion)
+                            }
+                        }
+                        if !isStreaming, messages.last?.role == "user", connected {
+                            Button(action: regenerateLastReply) {
+                                Label("إعادة المحاولة", systemImage: "arrow.clockwise")
+                            }.buttonStyle(.bordered)
+                        }
+                        if isStreaming {
+                            let parsed = Self.splitThinking(streamingText)
+                            messageBubble(
+                                role: "assistant",
+                                content: parsed.answer.isEmpty && (parsed.thinking ?? "").isEmpty ? "جارٍ التفكير..." : parsed.answer,
+                                thinking: parsed.thinking,
+                                hasImage: false,
+                                tokensPerSec: nil,
+                                showRegenerate: false
+                            )
+                            .id("streaming-bubble")
+                        }
+                        Color.clear.frame(height: 1).id("end-of-chat")
+                            .onAppear { followReply = true }
+                    }
+                    .frame(maxWidth: 760)
+                    .padding()
+                    .frame(maxWidth: .infinity)
+                }
+                .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { drag in
+                    if drag.translation.height > 12 && drag.translation.height > abs(drag.translation.width) * 1.4 { followReply = false }
+                })
+                .overlay(alignment: .bottomTrailing) {
+                    if !followReply && !messages.isEmpty && !composing {
+                        Button {
+                            followReply = true
+                            withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo("end-of-chat", anchor: .bottom) }
+                        } label: {
+                            Image(systemName: "arrow.down").font(.subheadline.weight(.semibold))
+                                .frame(width: 44, height: 44)
+                                .background(.regularMaterial, in: Circle())
+                                .overlay(Circle().stroke(Color.primary.opacity(0.08)))
+                                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+                        }.accessibilityLabel("آخر رسالة").padding(.trailing, 14).padding(.bottom, 10)
+                    }
+                }
+                .onAppear {
+                    if !messages.isEmpty { proxy.scrollTo("end-of-chat", anchor: .bottom) }
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .task(id: composing) {
+                    guard composing, followReply, !messages.isEmpty else { return }
+                    do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                    guard followReply else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                        proxy.scrollTo("end-of-chat", anchor: .bottom)
+                    }
+                }
+                .onChange(of: target) { _, id in
+                    if let id { followReply = false; proxy.scrollTo(id, anchor: .center) }
+                }
+                .onChange(of: streamingText) { _, _ in
+                    let now = Date()
+                    if !searching && followReply && now.timeIntervalSince(lastScrollTime) >= 0.18 {
+                        lastScrollTime = now
+                        proxy.scrollTo("streaming-bubble", anchor: .bottom)
+                    }
+                }
+                .onChange(of: conversation.messages.count) { _, _ in
+                    if !searching && followReply, let last = sortedMessages.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+            }
+    }
+
+    private func chatRow(_ msg: ChatMessageItem, isLastAssistant: Bool) -> some View {
+    messageBubble(
+        role: msg.role,
+        content: msg.content,
+        thinking: msg.thinking,
+        hasImage: msg.hasImage,
+        imageURL: msg.localImageURL,
+        tokensPerSec: msg.tokensPerSec,
+        showRegenerate: isLastAssistant && !isStreaming && connected
+    )
+    .contextMenu {
+        if !isStreaming {
+            Button("فرع جديد حتى هنا", systemImage: "arrow.triangle.branch") {
+                branch(at: msg, editing: false)
+            }
+            if msg.role == "user" {
+                Button("تعديل في فرع جديد", systemImage: "square.and.pencil") {
+                    branch(at: msg, editing: true)
+                }
+            }
+        }
+        Button("استخدام كوصف قناة YouTube", systemImage: "play.rectangle") {
+            channelText = msg.content
+            channelOpen = true
+        }.disabled(isStreaming)
+        Button("حفظ في الذاكرة", systemImage: "brain") { openWorkspace(msg.content) }
+        Button("قراءة بصوت عالٍ", systemImage: "speaker.wave.2") { voice.speak(msg.content, language: language, identifier: voiceID, speed: speechRate) }
+        Button("نسخ", systemImage: "doc.on.doc") {
+            UIPasteboard.general.string = msg.content
+            session.statusBanner = "تم النسخ"
+        }
+        Button("اقتباس في المسودة", systemImage: "text.quote") {
+            inputText += (inputText.isEmpty ? "" : "\n") + "> " + msg.content.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n"
+        }
+        if msg.role == "user" {
+            Button("إعادة استخدام النص", systemImage: "pencil") {
+                inputText += (inputText.isEmpty ? "" : "\n") + msg.content
+            }
+        }
+    }
+
+    }
+
+    @ViewBuilder private var attachmentPanel: some View {
+            if !cloud && session.connectionState.isConnected && !conversation.messages.isEmpty && !chatModels.contains(conversation.modelID) {
+                Button(session.installedLLMModels.isEmpty ? "تثبيت نموذج للمحادثة" : "اختيار نموذج متاح للجلسة") {
+                    if let id = session.installedLLMModels.first {
+                        conversation.modelID = id
+                        session.selectActiveModel(id)
+                    } else { selectedTab = 0 }
+                }.buttonStyle(.bordered).disabled(isStreaming)
+            }
+            if let errorMessage = errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.horizontal)
+                    .padding(.top, 4)
+            }
+            if let lastTokenUsage = lastTokenUsage, !isStreaming {
+                Text(lastTokenUsage)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+                    .padding(.top, 2)
+            }
+
+            if let thumb = attachedUIImage {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        Text(isProcessingImage ? "جارٍ تجهيز الصورة..." : "صورة مرفقة (مضغوطة للرفع السريع)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            attachedUIImage = nil
+                            attachedImageData = nil
+                            pickedPhotoItem = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityLabel("إزالة الصورة المرفقة")
+                    }
+
+                    if !selectedModelSupportsVision {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                            Text("النموذج الحالي (\(conversation.modelID)) قد لا يدعم قراءة الصور.")
+                                .font(.caption2)
+                            Spacer()
+                            if let visionID = installedVisionModelID {
+                                Button("تبديل إلى \(visionID)") {
+                                    conversation.modelID = visionID
+                                    session.selectActiveModel(visionID)
+                                    do { try modelContext.save() } catch { session.statusBanner = "تعذّر حفظ التعديلات. \(error.localizedDescription)" }
+                                }
+                                .font(.caption2.weight(.bold))
+                            }
+                        }
+                        .foregroundStyle(.orange)
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.top, 8)
+            }
+    }
+
+    private func loadPhoto(_ newItem: PhotosPickerItem?) {
+                Task {
+                    guard let newItem = newItem else { return }
+                    isProcessingImage = true
+                    defer {
+                        if pickedPhotoItem == newItem || pickedPhotoItem == nil {
+                            isProcessingImage = false
+                        }
+                    }
+                    guard let data = try? await newItem.loadTransferable(type: Data.self),
+                          let uiImg = UIImage(data: data) else {
+                        return
+                    }
+                    guard pickedPhotoItem == newItem else { return }
+                    attachedUIImage = uiImg
+                    let compressed = await Task.detached(priority: .userInitiated) {
+                        uiImg.resizedForUpload(maxDimension: 1280, compressionQuality: 0.78) ?? data
+                    }.value
+                    guard pickedPhotoItem == newItem else { return }
+                    attachedImageData = compressed
+                }
+    }
+
+    @ToolbarContentBuilder private var chatToolbar: some ToolbarContent {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { drawer = true } label: { DeckMenuIcon() }
+                    .accessibilityLabel("المحادثات والأدوات")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                if conversation.messages.isEmpty {
+                    Button {
+                        if voice.recording || voice.authorizing || voice.speaking { voice.stopAll() }
+                        else { voice.dictate($inputText, language: language, session: session) }
+                    } label: { Image(systemName: voice.recording ? "stop.fill" : "waveform") }
+                        .accessibilityLabel("إملاء صوتي")
+                } else {
+                    Menu {
+                        hostPicker
+                        Button("محادثة جديدة", systemImage: "square.and.pencil", action: startNew).disabled(isStreaming)
+                        conversationActions
+                    } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
+                    .accessibilityLabel("خيارات المحادثة")
+                }
+            }
+        if !conversation.messages.isEmpty {
+            ToolbarItem(placement: .principal) { modelMenu }
+        }
+    }
+
+    private func choose(_ name: String, _ remote: Bool) {
+        guard !isStreaming else { return }
+        let old = (conversation.modelID, conversation.geminiModel)
+        if remote { conversation.geminiModel = name }
+        else {
+            conversation.geminiModel = nil
+            conversation.modelID = name
+        }
+        do {
+            if conversation.modelContext != nil { try modelContext.save() }
+            if !remote { session.selectActiveModel(name) }
+            cachedExportText = buildMarkdownExportText()
+            errorMessage = nil
+        } catch {
+            conversation.modelID = old.0
+            conversation.geminiModel = old.1
+            errorMessage = "تعذّر حفظ النموذج المختار."
+        }
+    }
+
+    private var modelMenu: some View {
+        Button { choosingModel = true } label: {
+            HStack(spacing: 5) {
+                if cloud { Image(systemName: "sparkle").foregroundStyle(.indigo) }
+                Text(connected ? providerTitle : "اختيار النموذج").font(.subheadline.weight(.medium)).lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
+            }.frame(minHeight: 34).contentShape(Rectangle())
+        }.disabled(isStreaming).buttonStyle(.plain)
+    }
+
+    @ViewBuilder private var conversationActions: some View {
+        chatTools
+        Button("مكتبة النماذج", systemImage: "cube") { selectedTab = 0 }
+        Button("إعدادات النموذج والنظام", systemImage: "slider.horizontal.3") { showSystemPromptSheet = true }
+        if !conversation.messages.isEmpty {
+            ShareLink(item: cachedExportText.isEmpty ? buildMarkdownExportText() : cachedExportText) {
+                Label("تصدير المحادثة", systemImage: "square.and.arrow.up")
+            }
+        }
+    }
+
+    private var modelSettings: some View {
+            NavigationStack {
+                Form {
+                    Section("توجيه النموذج (System Prompt)") {
+                        TextEditor(text: $conversation.systemPrompt)
+                            .frame(minHeight: 140)
+                    }
+                    if !cloud {
+                    Section("معاملات التوليد والذاكرة (VRAM)") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(String(format: "الإبداع (Temperature): %.2f", conversation.effectiveTemperature))
+                                .font(.subheadline)
+                            Slider(
+                                value: Binding(
+                                    get: { conversation.effectiveTemperature },
+                                    set: { conversation.temperature = $0 }
+                                ),
+                                in: 0.0...1.5,
+                                step: 0.05
+                            )
+                        }
+                        Picker(
+                            "حجم السياق (num_ctx)",
+                            selection: Binding(
+                                get: { conversation.effectiveNumCtx },
+                                set: { conversation.numCtx = $0 }
+                            )
+                        ) {
+                            Text("4K (سريع • أقل VRAM)").tag(4096)
+                            Text("8K (متوازن)").tag(8192)
+                            Text("16K (محادثات طويلة)").tag(16384)
+                        }
+                    }
+                    }
+                }
+                .navigationTitle("إعدادات المحادثة")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("حفظ") {
+                            do { try modelContext.save() } catch { session.statusBanner = "تعذّر حفظ التعديلات. \(error.localizedDescription)" }
+                            showSystemPromptSheet = false
+                        }
+                    }
+                }
+            }
+    }
+
+    private func updateModel() {
+        guard !cloud, !isStreaming,
+              !chatModels.contains(conversation.modelID),
+              let id = session.installedLLMModels.first else { return }
+        if conversation.messages.isEmpty { conversation.modelID = id }
+    }
+
+    private var welcome: some View {
+        VStack(spacing: 0) {
+            Text(Calendar.current.component(.hour, from: Date()) < 12 ? "صباح الخير 👋" : "مساء الخير 👋")
+                .font(.body.weight(.medium))
+            Text("تحب نشتغل على إيه النهارده؟").font(.body).foregroundStyle(.secondary).padding(.top, 4)
+            Divider().padding(.vertical, 24)
+            if !connected {
+                shortcut(launchTitle, "bolt.fill") {
+                    if session.isColabWebActive || session.selectedBackend == .colab { session.openColabLauncher() }
+                    else { selectedTab = 4 }
+                }
+                if googleModels.isEmpty {
+                    shortcut("توصيل Gemini API", "sparkle") { showGemini = true }
+                } else {
+                    shortcut("اختيار نموذج Gemini", "sparkle") { choosingModel = true }
+                }
+                shortcut("خيارات الاتصال", "slider.horizontal.3") { selectedTab = 4 }
+            } else {
+                if !available {
+                    shortcut("اختيار نموذج للمحادثة", "square.grid.2x2") { selectedTab = 0 }
+                }
+                shortcut("ابحث عن أفكار على يوتيوب", "play.rectangle") { showTube = true }
+                shortcut("خطّط لمحتوى أسبوع", "calendar") {
+                    inputText = "ساعدني في إعداد خطة محتوى أسبوعية عن "
+                    composing = true
+                }
+                shortcut("نفّذ مهمة على موقع", "safari") { webTask = true }
+                shortcut("ابدأ مهمة مع الوكيل", "sparkles", action: useAgent)
+            }
+        }.frame(maxWidth: 480).padding(.vertical, 16)
+    }
+
+    private var launchTitle: String {
+        if session.isColabWebActive { return "العودة إلى الدفتر" }
+        if session.selectedBackend != .colab { return "فتح إعدادات الجلسة" }
+        return session.usesDrive ? "فتح الدفتر من Google Drive" : "فتح دفتر Colab"
+    }
+
+    private func shortcut(_ name: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon).frame(width: 22)
+                    .foregroundStyle(icon == "calendar" ? Color.orange : icon == "play.rectangle" ? Color.red : Color.indigo)
+                Text(name).font(.body).multilineTextAlignment(.leading)
+                Spacer()
+            }.padding(.vertical, 15).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    @ViewBuilder private var hostPicker: some View {
+        if !cloud && !conversation.modelID.hasPrefix("distributed:") && !session.poolNodes.isEmpty {
+            Picker("خادم المحادثة", selection: $selectedHost) {
+                Text("تلقائي").tag("auto")
+                Text("الرئيسي").tag("primary")
+                ForEach(session.poolNodes.filter(\.isEnabled)) { node in
+                    Text(node.name).tag(node.id.uuidString)
+                }
+            }.disabled(isStreaming)
+        }
+    }
+
+    private var supervisorModeMenu: some View {
+        Menu {
+            Toggle("تصنيف بالنموذج المحلي", isOn: $localSupervisor)
+            ForEach(ChatSupervisorMode.allCases) { m in
+                Button {
+                    supervisorModeRaw = m.rawValue
+                    session.statusBanner = "المشرف الذكي: \(m.arabicTitle)"
+                } label: {
+                    Label(m.arabicTitle, systemImage: m.rawValue == supervisorModeRaw ? "checkmark" : m.systemImage)
+                }
+            }
+        } label: {
+            Label("المشرف الذكي: \(supervisorMode.arabicTitle)", systemImage: supervisorMode.systemImage)
+        }
+    }
+
+    @ViewBuilder private var contextLine: some View {
+        let count = DeckContext.references(entries, for: conversation).count
+        if voice.recording {
+            Label("جاري الإملاء · اضغط إيقاف ثم راجع النص", systemImage: "waveform")
+                .font(.caption).foregroundStyle(.red)
+        } else {
+            HStack(spacing: 8) {
+                Menu {
+                    Toggle("تصنيف بالنموذج المحلي", isOn: $localSupervisor)
+                    ForEach(ChatSupervisorMode.allCases) { m in
+                        Button {
+                            supervisorModeRaw = m.rawValue
+                        } label: {
+                            Label(m.arabicTitle, systemImage: m.rawValue == supervisorModeRaw ? "checkmark" : m.systemImage)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: supervisorMode.systemImage)
+                            .font(.caption2)
+                        Text("المشرف: \(supervisorMode.arabicTitle)")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(supervisorMode == .off ? Color(.secondarySystemBackground) : Color.cyan.opacity(0.14), in: Capsule())
+                    .foregroundStyle(supervisorMode == .off ? Color.secondary : Color.cyan)
+                }
+                .buttonStyle(.plain)
+
+                if project != nil || count > 0 || conversation.ignoreReferences == true {
+                    Button { openWorkspace() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                            Text(project?.name ?? "المحادثة").lineLimit(1)
+                            Spacer()
+                            Text(conversation.ignoreReferences == true ? "السياق متوقف" : "\(count) مراجع")
+                            Image(systemName: "chevron.forward")
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Spacer()
+                }
+            }.padding(.horizontal, 8)
+        }
+    }
+
+    private var attachmentsMenu: some View {
+        Menu {
+            supervisorModeMenu
+            Button("تطوير ColabDeck", systemImage: "hammer") {
+                developmentGoal = inputText
+                showDevelopment = true
+            }.disabled(isStreaming || hasPendingRun)
+            Button("وكيل المتصفح", systemImage: "safari") {
+                voice.stopAll()
+                composing = false
+                webTaskGoal = inputText
+                webTaskInitialURL = nil
+                webTask = true
+            }.disabled(isStreaming)
+            Button("قراءة صفحة ويب", systemImage: "globe") { webReference = true }.disabled(isStreaming)
+            Button("إرفاق صورة", systemImage: "photo") { selectPhoto = true }
+            conversationActions
+            Button("توليد فيديو (AI) بالاستوديو", systemImage: "film.stack") {
+                sendDraftToVideoStudio(filmMode: false)
+            }.disabled(isStreaming)
+            Button("تحويل النص لفيلم 3D (AI)", systemImage: "cube.transparent") {
+                sendDraftToVideoStudio(filmMode: true)
+            }.disabled(isStreaming)
+            Button("الذاكرة وRAG", systemImage: "brain.head.profile") { showMemorySheet = true }
+                .disabled(isStreaming)
+            Button("الإضافات وMCP", systemImage: "puzzlepiece.extension") { showPluginsSheet = true }
+                .disabled(isStreaming)
+            Button("أبحاث يوتيوب", systemImage: "play.rectangle") { showTube = true }
+                .disabled(isStreaming || voice.recording)
+            Button("Gemini API", systemImage: "sparkle") { showGemini = true }.disabled(isStreaming)
+            Button("محادثة جديدة", systemImage: "square.and.pencil", action: startNew).disabled(isStreaming)
+            Button("وضع العمل · الوكيل", systemImage: "sparkles", action: useAgent).disabled(isStreaming)
+        } label: { Image(systemName: "plus").font(.title3).frame(width: 40, height: 44) }
+        .accessibilityLabel("المرفقات والأدوات")
+    }
+
+    private var composer: some View {
+        let expanded = composing || !inputText.isEmpty || attachedUIImage != nil || isStreaming
+        return VStack(spacing: 4) {
+            contextLine
+            if !expanded && conversation.messages.isEmpty && (cloud || !googleModels.isEmpty) {
+                modelMenu.font(.caption)
+            }
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    if !expanded { attachmentsMenu }
+                    TextField("اسأل عن أي شيء", text: $inputText, axis: .vertical)
+                        .focused($composing).disabled(voice.recording || voice.authorizing)
+                        .multilineTextAlignment(expanded ? .leading : .center)
+                        .lineLimit(1...6).padding(.horizontal, expanded ? 14 : 0)
+                        .padding(.top, expanded ? 12 : 0)
+                    if !expanded { voiceButton }
+                }.frame(minHeight: 44)
+                if expanded {
+                    HStack(spacing: 4) {
+                        attachmentsMenu
+                        if conversation.messages.isEmpty {
+                            modelMenu
+                        }
+                        Spacer(minLength: 0)
+                        voiceButton
+                        if isStreaming {
+                            Button(action: stopStreaming) {
+                                Image(systemName: "stop.circle.fill").font(.largeTitle).frame(minWidth: 44, minHeight: 44)
+                            }.accessibilityLabel("إيقاف الرد")
+                        } else if !connected || !available {
+                            Button { selectedTab = connected ? 0 : 4 } label: {
+                                Image(systemName: "bolt.circle.fill").font(.largeTitle).frame(minWidth: 44, minHeight: 44)
+                            }.accessibilityLabel("الاتصال واختيار نموذج")
+                        } else {
+                            Button { route { sendMessage() } } label: {
+                                Image(systemName: "arrow.up.circle.fill").font(.largeTitle).frame(minWidth: 44, minHeight: 44)
+                            }.disabled(!canSend).accessibilityLabel("إرسال")
+                        }
+                    }.padding(.bottom, 3)
+                }
+            }
+            .buttonStyle(.plain).padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 26))
+            .overlay(RoundedRectangle(cornerRadius: 26).stroke(Color.primary.opacity(0.10)))
+            .shadow(color: .black.opacity(0.09), radius: 10, y: 3)
+        }.frame(maxWidth: 760).padding(.horizontal, 14).padding(.vertical, 6)
+    }
+
+    private var canSend: Bool {
+        let hasText = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasImg = attachedImageData != nil
+        return !voice.recording && !voice.authorizing && available && (hasText || hasImg) && !isProcessingImage && connected && !isStreaming
+    }
+
+    private func checkpoint() {
+        guard let question = streamQuestion, !question.isDeleted, activeStreamToken != nil else { return }
+        let answer = Self.splitThinking(streamingText).answer
+        guard !answer.isEmpty, answer != question.interruptedAnswer else { return }
+        question.interruptedAnswer = answer
+        do { try modelContext.save() }
+        catch { session.statusBanner = "تعذّر حفظ الرد الجزئي على الجهاز. انسخ النص قبل المغادرة." }
+    }
+
+    @ViewBuilder private func recoveryRow(_ question: ChatMessageItem, latest: Bool) -> some View {
+        if !latest || !isStreaming {
+            VStack(alignment: .leading, spacing: 10) {
+                if let answer = question.interruptedAnswer {
+                    Label("رد غير مكتمل", systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: answer).textSelection(.enabled)
+                    if latest && connected {
+                        Button("متابعة التوليد", systemImage: "play.fill") {
+                            route { generate(continuing: answer) }
+                        }.buttonStyle(.bordered)
+                    }
+                }
+                if question.replyHistory != nil {
+                    Button("سجل الردود", systemImage: "clock.arrow.circlepath") {
+                        do {
+                            history = try ReplySnapshot.read(question.replyHistory)
+                            showHistory = true
+                        } catch { errorMessage = "تعذّر فتح سجل الردود." }
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func stopStreaming() {
+        checkpoint()
+        streamQuestion = nil
+        activeStreamToken = nil
+        streamingText = ""
+        streamingTask?.cancel()
+        streamingTask = nil
+        if let reqID = currentRequestID, let api = activeChatClient ?? session.client {
+            Task { await api.cancelChat(requestID: reqID) }
+        }
+        activeChatClient = nil
+        currentRequestID = nil
+        isStreaming = false
+    }
+
+    private func branch(at target: ChatMessageItem, editing: Bool) {
+        guard !isStreaming, !conversation.isDeleted else { return }
+        stageDraft()
+        flushDraft()
+        let fork = ChatConversation(title: "فرع · " + conversation.title,
+                                    modelID: conversation.modelID,
+                                    systemPrompt: conversation.systemPrompt,
+                                    temperature: conversation.temperature,
+                                    numCtx: conversation.numCtx)
+        fork.geminiModel = conversation.geminiModel
+        fork.projectID = conversation.projectID
+        fork.ignoreReferences = conversation.ignoreReferences
+        fork.ignoreGlobalMemory = conversation.ignoreGlobalMemory
+        var copies: [URL] = []
+        modelContext.insert(fork)
+        do {
+            for source in sortedMessages {
+                if editing && source.id == target.id {
+                    fork.draftText = source.content
+                    if source.hasImage {
+                        guard let url = source.localImageURL else { throw CocoaError(.fileNoSuchFile) }
+                        fork.draftPhoto = try Data(contentsOf: url)
+                    }
+                    break
+                }
+                var name: String?
+                if source.hasImage {
+                    guard let url = source.localImageURL,
+                          let file = saveLocalChatImage(try Data(contentsOf: url)) else {
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    name = file
+                    copies.append(url.deletingLastPathComponent().appendingPathComponent(file))
+                }
+                let copy = ChatMessageItem(role: source.role, content: source.content,
+                                           thinking: source.thinking, hasImageAttachment: source.hasImage,
+                                           localImageFileName: name, createdAt: source.createdAt,
+                                           tokensPerSec: source.tokensPerSec)
+                modelContext.insert(copy)
+                copy.conversation = fork
+                if source.id == target.id { break }
+            }
+            try modelContext.save()
+            openBranch(fork)
+        } catch {
+            modelContext.delete(fork)
+            for url in copies { try? FileManager.default.removeItem(at: url) }
+            errorMessage = "تعذّر نسخ المحادثة. راجع مساحة الجهاز والمرفقات الأصلية."
+        }
+    }
+
+    private func saveLocalChatImage(_ data: Data) -> String? {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        var dir = docs.appendingPathComponent("ChatImages", isDirectory: true)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? dir.setResourceValues(values)
+            let name = "img_\(UUID().uuidString.prefix(12)).jpg"
+            var fileURL = dir.appendingPathComponent(name)
+            try data.write(to: fileURL, options: .atomic)
+            try? fileURL.setResourceValues(values)
+            return name
+        } catch {
+            return nil
+        }
+    }
+
+    static func cleanupOrphanedChatImages(referencedFileNames: Set<String>) {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("ChatImages", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for url in entries {
+            let name = url.lastPathComponent
+            if referencedFileNames.contains(name) { continue }
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mtime < cutoff {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    private func regenerateLastReply() { route { generate(continuing: nil) } }
+
+    private func generate(continuing prefix: String?) {
+        guard !isStreaming, let last = sortedMessages.last else { return }
+        guard available else {
+            errorMessage = "اختر نموذجًا متاحًا من القائمة أعلى المحادثة."
+            return
+        }
+        let replacement = last.role == "assistant" ? last : nil
+        guard let user = sortedMessages.last(where: { $0.role == "user" }) else { return }
+        var images: [String]?
+        if user.hasImage {
+            guard selectedModelSupportsVision else {
+                errorMessage = "اختر نموذجًا يدعم الصور لإعادة إرسال المرفق."
+                return
+            }
+            guard let url = user.localImageURL, let data = try? Data(contentsOf: url) else {
+                errorMessage = "تعذّر العثور على الصورة الأصلية. أرفقها من جديد."
+                return
+            }
+            images = [data.base64EncodedString()]
+        }
+        startStreamingResponse(imagesToSend: images, replacing: replacement, prefix: prefix)
+    }
+
+    private func sendMessage() {
+        guard canSend else { return }
+        let rawPrompt = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let imgData = attachedImageData
+        let hasImg = imgData != nil
+        let hasAnyClient = session.routedClient(for: .chat, preferredModel: conversation.modelID) != nil || session.client != nil
+        guard (!rawPrompt.isEmpty || hasImg), cloud || hasAnyClient else { return }
+        let prompt = rawPrompt.isEmpty ? "صف هذه الصورة بالتفصيل." : rawPrompt
+
+        errorMessage = nil
+
+        var localFileName: String?
+        var imagesToSend: [String]?
+        if let data = imgData {
+            guard let name = saveLocalChatImage(data) else { errorMessage = "تعذّر حفظ الصورة محليًا."; return }
+            localFileName = name
+            imagesToSend = [data.base64EncodedString()]
+        }
+        if conversation.messages.isEmpty && conversation.title == "محادثة جديدة" {
+            conversation.title = String(prompt.prefix(34))
+        }
+
+        let userItem = ChatMessageItem(
+            role: "user",
+            content: prompt,
+            hasImageAttachment: hasImg,
+            localImageFileName: localFileName
+        )
+        if conversation.modelContext == nil { modelContext.insert(conversation) }
+        modelContext.insert(userItem)
+        userItem.conversation = conversation
+        conversation.updatedAt = Date()
+        conversation.draftText = nil
+        conversation.draftPhoto = nil
+        do { try modelContext.save() }
+        catch {
+            modelContext.delete(userItem)
+            if let url = localFileName {
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                try? FileManager.default.removeItem(at: docs.appendingPathComponent("ChatImages").appendingPathComponent(url))
+            }
+            stageDraft()
+            errorMessage = "تعذّر حفظ الرسالة. مسودتك ما زالت موجودة."
+            return
+        }
+        inputText = ""
+        attachedUIImage = nil
+        attachedImageData = nil
+        pickedPhotoItem = nil
+        if supervisorMode != .off && !hasImg {
+            Task { @MainActor in
+                await evaluateAndDispatch(prompt: prompt, imagesToSend: imagesToSend)
+            }
+        } else {
+            startStreamingResponse(imagesToSend: imagesToSend)
+        }
+    }
+
+    private func trimmedOutgoingMessages(numCtx: Int, excluding: UUID?, context: String) -> [OutgoingChatMessage] {
+        let budgetChars = max(1600, Int(Double(numCtx) * 0.75 * 3.5))
+        var chosen: [OutgoingChatMessage] = []
+        var usedChars = conversation.systemPrompt.count
+        for msg in sortedMessages.reversed() where msg.id != excluding {
+            let cost = msg.content.count + 32
+            if !chosen.isEmpty && (usedChars + cost) > budgetChars {
+                break
+            }
+            let include = chosen.isEmpty && msg.role == "user" && !context.isEmpty
+            let content = include ? context + "\n\nسؤال المستخدم\n" + msg.content : msg.content
+            if include { usedChars += context.count + 30 }
+            chosen.append(OutgoingChatMessage(role: msg.role, content: content))
+            usedChars += cost
+        }
+        return chosen.reversed()
+    }
+
+    private func startStreamingResponse(imagesToSend: [String]?, replacing: ChatMessageItem? = nil, prefix: String? = nil) {
+        let remote = conversation.geminiModel
+        let routedChat = remote == nil ? session.client(for: .chat, preferredModel: conversation.modelID) : nil
+        var chosenAPI = remote == nil ? (routedChat?.client ?? session.client) : nil
+        if remote == nil && selectedHost != "auto" && !conversation.modelID.hasPrefix("distributed:") {
+            if selectedHost == "primary" {
+                chosenAPI = session.connectionState.isConnected && session.installedLLMModels.contains(conversation.modelID) ? session.client : nil
+            } else if let node = session.poolNodes.first(where: { $0.isEnabled && $0.id.uuidString == selectedHost }),
+                      let state = session.nodeStates[node.id], state.status.isConnected,
+                      state.installedLLMModels.contains(conversation.modelID) {
+                chosenAPI = session.nodeClient(for: node)
+            } else { chosenAPI = nil }
+            guard chosenAPI != nil else { errorMessage = "النموذج غير متاح على الخادم المحدد. راجع خادم المحادثة."; return }
+        }
+        let api = chosenAPI
+        let key = remote == nil ? nil : KeychainHelper.load(account: GeminiClient.account)
+        if remote != nil && key == nil {
+            errorMessage = "أعد توصيل مفتاح Gemini من قائمة المزيد ثم أعد المحاولة."
+            return
+        }
+        guard !isStreaming, (remote != nil || api != nil),
+              let user = sortedMessages.last(where: { $0.role == "user" }) else { return }
+        activeChatClient = api
+        if prefix == nil, let old = user.interruptedAnswer {
+            let previous = user.replyHistory
+            do {
+                user.replyHistory = try ReplySnapshot(old, thinking: nil, speed: nil, partial: true).appended(to: previous)
+                user.interruptedAnswer = nil
+                try modelContext.save()
+            } catch {
+                user.interruptedAnswer = old
+                user.replyHistory = previous
+                errorMessage = "تعذّر أرشفة الرد الجزئي."
+                return
+            }
+        }
+        streamQuestion = user
+        let temp = conversation.effectiveTemperature
+        let ctx = conversation.effectiveNumCtx
+        voice.stopAll()
+        let question = sortedMessages.last(where: { $0.role == "user" })?.content ?? ""
+        let extra = DeckContext.build(chat: conversation, project: project, entries: entries, query: question)
+        var outgoing = trimmedOutgoingMessages(numCtx: ctx, excluding: replacing?.id, context: extra)
+        var attachments = imagesToSend
+        if let prefix {
+            if let images = attachments, let last = outgoing.popLast() {
+                outgoing.append(OutgoingChatMessage(role: last.role, content: last.content, images: images))
+                attachments = nil
+            }
+            outgoing.append(OutgoingChatMessage(role: "assistant", content: prefix))
+            outgoing.append(OutgoingChatMessage(role: "user", content: "أكمل الرد السابق من حيث توقفت بنفس لغته دون تكراره."))
+        }
+        let modelID = conversation.modelID
+        let chatGuard = "ملاحظة تنفيذية إلزامية: أنت الآن في وضع المحادثة العادية فقط ولا تملك أدوات تنفيذ ملفات أو أوامر أو توليد فيديو. ممنوع أن تدّعي أنك ستبدأ التنفيذ أو تعديل الكود أو العمل بصمت. إذا طلب المستخدم تنفيذ مهمة أو إنتاج فيديو، وجّهه بوضوح في جملة قصيرة لاستخدام بطاقة الوكيل أو خيار «توليد فيديو (AI)» من زر (+)."
+        let sysPrompt = conversation.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? chatGuard
+            : conversation.systemPrompt + "\n\n" + chatGuard
+        let reqID = "chat_\(UUID().uuidString.prefix(12))"
+        let runToken = UUID()
+
+        followReply = true
+        errorMessage = nil
+        lastTokenUsage = nil
+        activeStreamToken = runToken
+        currentRequestID = remote == nil ? reqID : nil
+        isStreaming = true
+        let lead = prefix.map { $0 + "\n" } ?? ""
+        streamingText = lead
+
+        streamingTask = Task { @MainActor in
+            var lastSave = Date.distantPast
+            var accumulated = ""
+            var finalTPS: Double?
+            var finalUsage: (prompt: Int?, candidates: Int?, total: Int?) = (nil, nil, nil)
+            var completed = false
+            do {
+                let stream: AsyncThrowingStream<ChatStreamEvent, Error>
+                if let remote, let key {
+                    stream = GeminiClient(key: key).stream(model: remote, messages: outgoing, prompt: sysPrompt, images: attachments)
+                } else if let api {
+                    stream = api.streamChat(model: modelID, messages: outgoing, systemPrompt: sysPrompt,
+                                            temperature: temp, numCtx: ctx, requestID: reqID, images: attachments,
+                                            projectID: conversation.projectID?.uuidString, useMemory: true)
+                } else { throw GeminiClient.Failure("تعذّر الوصول إلى مزوّد المحادثة.") }
+                for try await event in stream {
+                    if Task.isCancelled || activeStreamToken != runToken { break }
+                    if let err = event.error, !err.isEmpty {
+                        errorMessage = err
+                    }
+                    if event.done { completed = true }
+                    accumulated += event.token
+                    streamingText = lead + accumulated
+                    if Date().timeIntervalSince(lastSave) >= 3 {
+                        checkpoint()
+                        lastSave = Date()
+                    }
+                    if let tps = event.tokensPerSec {
+                        finalTPS = tps
+                    }
+                    if event.totalTokens != nil || event.promptTokens != nil || event.completionTokens != nil {
+                        finalUsage = (event.promptTokens, event.completionTokens, event.totalTokens)
+                    }
+                }
+            } catch {
+                if !Task.isCancelled && activeStreamToken == runToken {
+                    errorMessage = error.localizedDescription
+                }
+            }
+            if let total = finalUsage.total {
+                if let p = finalUsage.prompt, let c = finalUsage.candidates {
+                    lastTokenUsage = "استهلاك Gemini: \(total) توكن (\(p) إدخال • \(c) إخراج)"
+                } else {
+                    lastTokenUsage = "استهلاك Gemini: \(total) توكن"
+                }
+            }
+
+            guard !Task.isCancelled, activeStreamToken == runToken else { return }
+            checkpoint()
+            let parsed = Self.splitThinking(accumulated)
+            if errorMessage == nil && (!completed || parsed.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                errorMessage = "الرد لم يكتمل. يمكنك إعادة المحاولة."
+            }
+            if !conversation.isDeleted && errorMessage == nil {
+                let response = replacing ?? ChatMessageItem(role: "assistant", content: parsed.answer)
+                let previous = (response.content, response.thinking, response.tokensPerSec)
+                if replacing == nil {
+                    modelContext.insert(response)
+                    response.conversation = conversation
+                }
+                response.content = lead + parsed.answer
+                response.thinking = parsed.thinking
+                response.tokensPerSec = finalTPS
+                conversation.updatedAt = Date()
+                let previousHistory = user.replyHistory
+                let partial = user.interruptedAnswer
+                do {
+                    if replacing != nil {
+                        user.replyHistory = try ReplySnapshot(previous.0, thinking: previous.1, speed: previous.2, partial: false).appended(to: previousHistory)
+                    }
+                    user.interruptedAnswer = nil
+                    try modelContext.save()
+                    cachedExportText = buildMarkdownExportText()
+                    if autoSpeak && !more && phase == .active && selectedTab == 1 && !drawer && !voice.recording && !session.showColabOverlay {
+                        voice.speak(parsed.answer, language: language, identifier: voiceID, speed: speechRate)
+                    }
+                } catch {
+                    user.replyHistory = previousHistory
+                    user.interruptedAnswer = partial
+                    if replacing == nil { modelContext.delete(response) }
+                    else {
+                        response.content = previous.0
+                        response.thinking = previous.1
+                        response.tokensPerSec = previous.2
+                    }
+                    errorMessage = "تعذّر حفظ الرد. أعد المحاولة."
+                }
+            }
+            if activeStreamToken == runToken {
+                streamingText = ""
+                activeChatClient = nil
+                currentRequestID = nil
+                streamQuestion = nil
+                activeStreamToken = nil
+                isStreaming = false
+            }
+        }
+    }
+
+    // MARK: - Smart Chat Supervisor Agent
+
+    @ViewBuilder
+    private var supervisorStatusCard: some View {
+        if supervisorRun != nil || supervisorDecision != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                if let run = supervisorRun {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles.rectangle.stack.fill")
+                            .foregroundStyle(.cyan)
+                        Text("المشرف الذكي يشغّل فريق الوكلاء")
+                            .font(.caption.weight(.bold))
+                        if let node = supervisorRunNodeName, session.connectedNodeCount > 1 {
+                            Text("· \(node)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(supervisorStatusLabel(run.status))
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.cyan.opacity(0.18), in: Capsule())
+                    }
+
+                    if let agents = run.selectedAgents, !agents.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 5) {
+                                ForEach(agents, id: \.self) { aid in
+                                    let label = SpecialistAgentItem.fallbackRoster.first(where: { $0.id == aid })?.name ?? aid
+                                    Text(label)
+                                        .font(.caption2)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+
+                    if run.mode == "develop" {
+                        DevelopmentProgress(run: run, client: supervisorRunClient, instruction: $nextInstruction)
+                            .id(run.runID)
+                    }
+                    if let lastStep = run.steps.last {
+                        Text("\(lastStep.arabicRole): \(lastStep.message)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    if run.status == "awaiting_approval", let pending = run.pendingAction {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("موافقة مطلوبة قبل: \(pending.tool) — \(pending.summary)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            if let args = pending.args {
+                                ScrollView {
+                                    Text(verbatim: args.keys.sorted().map { "\($0) = \(args[$0] ?? "")" }.joined(separator: "\n"))
+                                        .font(.footnote.monospaced()).textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }.frame(maxHeight: 180).environment(\.layoutDirection, .leftToRight)
+                            }
+                            HStack(spacing: 8) {
+                                Button(pending.tool == "browser_edit" ? "مراجعة التعديل" : "موافقة") {
+                                    if pending.tool == "browser_edit" {
+                                        editProposal = BrowserProposal(runID: run.runID, pending: pending)
+                                        if editProposal == nil { errorMessage = "راجع رابط التعديل." }
+                                    } else {
+                                        Task { await respondToSupervisorApproval(runID: run.runID, approved: true, expected: pending.actionID) }
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                                .controlSize(.mini)
+                                .disabled(supervisorApprovalBusy)
+
+                                Button("رفض", role: .destructive) {
+                                    Task { await respondToSupervisorApproval(runID: run.runID, approved: false, expected: pending.actionID) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(supervisorApprovalBusy)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    HStack(spacing: 8) {
+                        if run.mode != "develop", let decision = supervisorDecision {
+                            Button("فتح في مساحة الوكلاء") {
+                                handoffSupervisorToWorkspace(decision: decision, autoStart: false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        if ["running", "paused", "failed", "cancelled"].contains(run.status) {
+                            Button(run.status == "running" ? "تعليق" : (run.status == "paused" ? "استكمال من آخر نقطة" : "إعادة")) {
+                                Task { await changeSupervisor(run) }
+                            }.buttonStyle(.bordered).disabled(supervisorApprovalBusy)
+                        }
+                        if run.status == "queued" || run.status == "running" || run.status == "awaiting_approval" {
+                            Button("إيقاف", role: .destructive) {
+                                Task { await cancelSupervisorRun() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        } else {
+                            Button("إخفاء") {
+                                supervisorRun = nil
+                                UserDefaults.standard.removeObject(forKey: runStorageKey)
+                                supervisorDecision = nil
+                                supervisorRunClient = nil
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                } else if let decision = supervisorDecision {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(.cyan)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("توجيه المشرف: \(decision.primaryAgentName)")
+                                .font(.caption.weight(.bold))
+                            Text(decision.reasonAR)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        Button {
+                            supervisorDecision = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("إخفاء توجيه المشرف")
+                    }
+
+                    HStack(spacing: 8) {
+                        if decision.suggestedAction == "browser_task" {
+                            Button("فتح وكيل المتصفح") {
+                                webTaskGoal = supervisorPromptText.isEmpty ? decision.refinedGoal : supervisorPromptText
+                                webTaskInitialURL = decision.extractedURL
+                                webTask = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                        } else if decision.suggestedAction == "video_studio" {
+                            Button("إرسال لاستوديو الفيديو (AI)") {
+                                let text = supervisorPromptText.isEmpty ? decision.refinedGoal : supervisorPromptText
+                                sendDraftToVideoStudio(text: text, filmMode: text.count > 180 || text.contains("فيلم") || text.contains("مشاهد"))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                            Button("كفيلم 3D") {
+                                let text = supervisorPromptText.isEmpty ? decision.refinedGoal : supervisorPromptText
+                                sendDraftToVideoStudio(text: text, filmMode: true)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        } else if decision.suggestedAction == "gpu_dashboard" {
+                            Button("فتح لوحة GPU") {
+                                showGPUDashboardSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                        } else {
+                            if session.connectedNodeCount == 0 {
+                                Button("توصيل جلسة GPU") {
+                                    selectedTab = 4
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.mini)
+                            } else {
+                                Button("تشغيل الفريق") {
+                                    handoffSupervisorToWorkspace(decision: decision, autoStart: true)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            }
+                        }
+
+                        if !isStreaming {
+                            Button("رد شات عادي") {
+                                supervisorDecision = nil
+                                startStreamingResponse(imagesToSend: nil)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.cyan.opacity(0.35)))
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+        }
+    }
+
+    private func supervisorStatusLabel(_ status: String) -> String {
+        switch status {
+        case "queued": return "انتظار"
+        case "running": return "يعمل"
+        case "awaiting_approval": return "موافقة"
+        case "paused": return "متوقف"
+        case "completed": return "مكتمل"
+        case "cancelled": return "ملغي"
+        case "failed": return "فشل"
+        default: return status
+        }
+    }
+
+    private var previousDevelopmentID: String? {
+        guard let run = supervisorRun, run.mode == "develop", run.status == "completed",
+              supervisorRunClient?.baseURLString == session.client?.baseURLString else { return nil }
+        return run.runID
+    }
+
+    private func beginDevelopment(_ goal: String, _ steps: Int, _ sendToken: Bool, _ log: String?, _ prior: String?) {
+        guard let api = session.client, !hasPendingRun else { return }
+        if (sendToken || log != nil) && !api.permitsDevelopmentToken {
+            errorMessage = "اتصل بخادم HTTPS قبل إرسال سجل أو مفتاح GitHub."
+            return
+        }
+        startingDevelopment = true
+        composing = false
+        let decision = ChatRouteDecision(
+            shouldDelegate: true, confidence: 1, intentCategory: "development",
+            reasonAR: "تطوير نسخة مستقلة للمراجعة", primaryAgent: "coding_agent",
+            primaryAgentName: "تطوير ColabDeck", selectedAgents: ["project_manager","coding_agent","qa_agent"],
+            recommendedTools: [], suggestedMode: "develop", suggestedAction: "agent_run",
+            extractedURL: nil, refinedGoal: goal, classifierSource: "user")
+        let model = developmentModel
+        let token = sendToken ? session.githubToken : nil
+        supervisorPollTask?.cancel()
+        supervisorRunClient = api
+        supervisorRunNodeName = api.baseURLString
+        nextInstruction = ""
+        supervisorPollTask = Task { @MainActor in
+            do {
+                let run = try await api.startAgentRun(goal: goal, model: model, mode: .orchestrator,
+                    enabledSkills: [], enabledTools: [], requireApproval: true, githubToken: token,
+                    maxSteps: steps, development: true, autoECCGuardrails: autoECCGuardrails,
+                    buildLog: log, priorRunID: prior)
+                startingDevelopment = false
+                supervisorDecision = decision
+                supervisorRun = run
+                rememberRun(run, decision: decision, api: api)
+                await pollSupervisorRun(runID: run.runID, api: api, decision: decision)
+            } catch { startingDevelopment = false; errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func evaluateAndDispatch(prompt: String, imagesToSend: [String]?) async {
+        supervisorPromptText = prompt
+        let command = prompt.lowercased()
+        if !hasPendingRun && (command.hasPrefix("طور نفسك") || command.hasPrefix("طوّر نفسك")
+            || command.hasPrefix("طور colabdeck") || command.hasPrefix("طوّر colabdeck")
+            || command.hasPrefix("develop colabdeck")) {
+            developmentGoal = prompt
+            showDevelopment = true
+            return
+        }
+        if startingDevelopment || (hasPendingRun && supervisorRun?.mode == "develop") {
+            nextInstruction = prompt
+            session.statusBanner = "علّق المهمة ثم استكملها لإضافة التوجيه."
+            return
+        }
+        let recent = sortedMessages.suffix(4).map { (role: $0.role, content: $0.content) }
+        let routedForHint = session.routedClient(for: .agent, preferredModel: conversation.modelID) ?? session.client
+        let decision = await ChatSupervisorRouter.route(
+            message: prompt,
+            recentMessages: recent,
+            model: cloud ? nil : conversation.modelID,
+            installedModels: session.installedLLMModels,
+            api: routedForHint,
+            useLLM: localSupervisor && !cloud && !conversation.modelID.hasPrefix("distributed:")
+        )
+
+        guard decision.shouldDelegate else {
+            startStreamingResponse(imagesToSend: imagesToSend)
+            return
+        }
+
+        supervisorDecision = decision
+
+        if supervisorMode == .suggest {
+            // Unobtrusive suggestion: reply normally in chat right away without blocking.
+            startStreamingResponse(imagesToSend: imagesToSend)
+            return
+        }
+
+        // Auto-execute mode: launch inline orchestrator run directly when agent_run and a GPU node is connected.
+        if decision.suggestedAction == "agent_run" {
+            let effectiveModel = conversation.geminiModel.map { "gemini:" + $0 } ?? conversation.modelID
+            if let routedNode = session.client(for: .agent, preferredModel: effectiveModel) {
+                await startInlineSupervisorRun(
+                    decision: decision,
+                    prompt: prompt,
+                    model: effectiveModel,
+                    api: routedNode.client,
+                    nodeName: routedNode.nodeName
+                )
+                return
+            }
+        }
+        // Honest handling when offline or routing to Video Studio / Browser / GPU:
+        // NEVER fall back to fake-execution chat promises when user asked to execute!
+        if decision.suggestedAction == "video_studio" {
+            let text = decision.refinedGoal.isEmpty ? prompt : decision.refinedGoal
+            let wantsFilm = text.count > 180 || text.contains("فيلم") || text.contains("مشاهد")
+            session.videoDraft = SessionManager.VideoDraft(prompt: text, targetFilmMode: wantsFilm, preferredModelID: "wan21-1.3b")
+            session.statusBanner = "تم تجهيز وصف الفيديو — اضغط «إرسال لاستوديو الفيديو (AI)»."
+        } else if decision.suggestedAction == "agent_run" && session.connectedNodeCount == 0 {
+            session.statusBanner = "لا يوجد خادم GPU متصل لتنفيذ الأدوات الآن. وصّل الجلسة من تبويب الجلسة."
+        }
+    }
+
+    private func sendDraftToVideoStudio(text: String? = nil, filmMode: Bool) {
+        let candidate = (text ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = sortedMessages.reversed().first(where: { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.content ?? ""
+        let chosen = candidate.isEmpty ? String(fallback.prefix(2000)) : candidate
+        session.videoDraft = SessionManager.VideoDraft(
+            prompt: chosen,
+            title: String(chosen.prefix(40)),
+            targetFilmMode: filmMode,
+            preferredModelID: "wan21-1.3b"
+        )
+        selectedTab = 2
+    }
+
+    private func startInlineSupervisorRun(
+        decision: ChatRouteDecision,
+        prompt: String,
+        model: String,
+        api: ColabAPIClient,
+        nodeName: String
+    ) async {
+        supervisorPollTask?.cancel()
+        supervisorRunClient = api
+        supervisorRunNodeName = nodeName
+        let tools = decision.recommendedTools.isEmpty
+            ? ["list_files", "search_files", "read_file", "patch_file", "write_file", "verify_app_project", "git_status_diff", "fetch_url"]
+            : decision.recommendedTools
+        let needsGH = tools.contains("git_push") || tools.contains("git_clone") || tools.contains("github_api")
+        do {
+            let started = try await api.startAgentRun(
+                goal: decision.refinedGoal.isEmpty ? prompt : decision.refinedGoal,
+                model: model,
+                mode: .orchestrator,
+                enabledSkills: ["coder", "director_25d", "researcher", "github_publisher"] + session.skills.filter { !$0.builtin && decision.selectedAgents.contains($0.id) }.map(\.id),
+                enabledTools: tools,
+                requireApproval: true,
+                githubToken: needsGH ? session.githubToken : nil,
+                maxSteps: 6,
+                selectedAgents: decision.selectedAgents,
+                autoECCGuardrails: autoECCGuardrails
+            )
+            rememberRun(started, decision: decision, api: api)
+            supervisorRun = started
+            supervisorPollTask = Task { @MainActor in
+                await pollSupervisorRun(runID: started.runID, api: api, decision: decision)
+            }
+        } catch {
+            errorMessage = "تعذّر تشغيل المشرف الذكي تلقائيًا: \(error.localizedDescription)"
+            startStreamingResponse(imagesToSend: nil)
+        }
+    }
+
+    private struct RunBookmark: Codable {
+        let id: String
+        let host: String
+        let decision: ChatRouteDecision
+    }
+
+    private var runStorageKey: String { "deck.supervisor." + conversation.id.uuidString }
+
+    private func rememberRun(_ run: AgentRunResponse, decision: ChatRouteDecision, api: ColabAPIClient) {
+        let bookmark = RunBookmark(id: run.runID, host: api.baseURLString, decision: decision)
+        do { UserDefaults.standard.set(try JSONEncoder().encode(bookmark), forKey: runStorageKey) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    @MainActor private func restoreSupervisor() async {
+        selectedHost = UserDefaults.standard.string(forKey: "deck.host." + conversation.id.uuidString) ?? "auto"
+        guard let data = UserDefaults.standard.data(forKey: runStorageKey) else { return }
+        let saved: RunBookmark
+        do {
+            saved = try JSONDecoder().decode(RunBookmark.self, from: data)
+        } catch {
+            print("[ColabDeck] Failed to decode RunBookmark: \(error.localizedDescription)")
+            UserDefaults.standard.removeObject(forKey: runStorageKey)
+            return
+        }
+        let api = session.client?.baseURLString == saved.host ? session.client :
+            session.poolNodes.first(where: { $0.isEnabled && ColabAPIClient.normalizeBaseURL($0.baseURL) == saved.host })
+                .flatMap { session.nodeClient(for: $0) }
+        guard let api else { return }
+        do {
+            let restored = try await api.pollAgentRun(runID: saved.id)
+            supervisorDecision = saved.decision
+            supervisorRunClient = api
+            supervisorRun = restored
+            if saved.decision.suggestedMode == "develop",
+               restored.status == "completed",
+               UserDefaults.standard.string(forKey: runStorageKey + ".delivered") == saved.id {
+                return
+            }
+            if ["completed", "failed", "cancelled", "paused"].contains(restored.status) {
+                return
+            }
+            supervisorPollTask?.cancel()
+            supervisorPollTask = Task { @MainActor in
+                await pollSupervisorRun(runID: saved.id, api: api, decision: saved.decision)
+            }
+        } catch ColabAPIError.serverError(404, _) {
+            UserDefaults.standard.removeObject(forKey: runStorageKey)
+            supervisorRunClient = nil
+            supervisorDecision = nil
+            supervisorRun = nil
+        } catch {
+            // Keep bookmark for transient network failures so it can recover later.
+            supervisorDecision = saved.decision
+            supervisorRunClient = api
+        }
+    }
+
+    @MainActor private func changeSupervisor(_ run: AgentRunResponse) async {
+        guard let api = supervisorRunClient, let decision = supervisorDecision, !supervisorApprovalBusy else { return }
+        supervisorApprovalBusy = true
+        defer { supervisorApprovalBusy = false }
+        do {
+            if run.status == "running" {
+                try await api.pauseAgentRun(runID: run.runID)
+                return
+            }
+            let next: AgentRunResponse
+            if run.status == "paused" {
+                next = try await api.resumeAgentRun(runID: run.runID, instruction: run.mode == "develop" ? nextInstruction : nil)
+                nextInstruction = ""
+            }
+            else { next = try await api.retryAgentRun(runID: run.runID) }
+            supervisorPollTask?.cancel()
+            rememberRun(next, decision: decision, api: api)
+            supervisorRun = next
+            supervisorPollTask = Task { @MainActor in
+                await pollSupervisorRun(runID: next.runID, api: api, decision: decision)
+            }
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func pollSupervisorRun(runID: String, api: ColabAPIClient, decision: ChatRouteDecision) async {
+        var errors = 0
+        while !Task.isCancelled {
+            do {
+                let updated = try await api.pollAgentRun(runID: runID)
+                guard !Task.isCancelled else { return }
+                errors = 0
+                supervisorRun = updated
+                if ["completed", "failed", "cancelled", "paused"].contains(updated.status) {
+                    if updated.status == "completed", let answer = updated.finalAnswer, !answer.isEmpty, !conversation.isDeleted {
+                        let header = "🤖 **\(decision.primaryAgentName)**\n\n"
+                        let item = ChatMessageItem(role: "assistant", content: header + answer)
+                        modelContext.insert(item)
+                        item.conversation = conversation
+                        conversation.updatedAt = Date()
+                        do { try modelContext.save() } catch { session.statusBanner = "تعذّر حفظ التعديلات. \(error.localizedDescription)" }
+                        cachedExportText = buildMarkdownExportText()
+                        if updated.mode == "develop" {
+                            UserDefaults.standard.set(updated.runID, forKey: runStorageKey + ".delivered")
+                        } else {
+                            UserDefaults.standard.removeObject(forKey: runStorageKey)
+                        }
+                    } else if updated.status == "failed" {
+                        errorMessage = updated.error ?? "فشلت مهمة المشرف الذكي."
+                    }
+                    return
+                }
+            } catch ColabAPIError.serverError(404, _) {
+                UserDefaults.standard.removeObject(forKey: runStorageKey)
+                supervisorRunClient = nil
+                supervisorDecision = nil
+                supervisorRun = nil
+                session.statusBanner = "انتهت مهمة المشرف السابقة على الخادم وتم مسح مرجعها."
+                return
+            } catch {
+                errors += 1
+                if errors >= 10 {
+                    errorMessage = "انقطعت متابعة مهمة المشرف الذكي."
+                    return
+                }
+            }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        }
+    }
+
+    private func respondToSupervisorApproval(runID: String, approved: Bool, expected: String?) async {
+        guard let api = supervisorRunClient ?? session.client, !supervisorApprovalBusy,
+              let run = supervisorRun, run.runID == runID,
+              let pending = run.pendingAction, pending.actionID == expected else { return }
+        supervisorApprovalBusy = true
+        defer { supervisorApprovalBusy = false }
+        var note = ""
+        do {
+            if approved && pending.tool == "gemini_request" {
+                guard expected != nil, let name = pending.args?["model"], run.model == "gemini:" + name,
+                      let key = KeychainHelper.load(account: GeminiClient.account),
+                      let payload = pending.args?["messages"] else {
+                    throw GeminiClient.Failure("راجع إعدادات Gemini قبل الإرسال.")
+                }
+                note = try await GeminiClient(key: key).agentReply(model: name, payload: payload)
+            }
+            try await api.approveAgentAction(runID: runID, approved: approved, note: note, actionID: expected)
+            if let cur = supervisorRun, cur.runID == runID {
+                supervisorRun = cur.clearingPendingAction()
+            }
+            session.statusBanner = approved ? "تمت الموافقة والمتابعة." : "تم رفض الإجراء."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func cancelSupervisorRun() async {
+        guard let runID = supervisorRun?.runID, let api = supervisorRunClient ?? session.client else { return }
+        supervisorPollTask?.cancel()
+        supervisorPollTask = nil
+        try? await api.cancelAgentRun(runID: runID)
+        supervisorRun = try? await api.pollAgentRun(runID: runID)
+        session.statusBanner = "تم إيقاف مهمة المشرف الذكي."
+    }
+
+    private func handoffSupervisorToWorkspace(decision: ChatRouteDecision, autoStart: Bool) {
+        let model = conversation.geminiModel.map { "gemini:" + $0 } ?? conversation.modelID
+        let goalText = supervisorPromptText.isEmpty ? decision.refinedGoal : supervisorPromptText
+        session.workDraft = SessionManager.WorkDraft(
+            model: model,
+            text: goalText,
+            mode: .orchestrator,
+            selectedAgents: decision.selectedAgents,
+            enabledTools: decision.recommendedTools,
+            autoStart: autoStart
+        )
+        selectedTab = 3
+    }
+
+    private func messageBubble(
+        role: String,
+        content: String,
+        thinking: String?,
+        hasImage: Bool,
+        imageURL: URL? = nil,
+        tokensPerSec: Double?,
+        showRegenerate: Bool
+    ) -> some View {
+        let isUser = role == "user"
+        let segments = isUser ? [MessageSegment(id: 0, kind: .text, language: nil, text: content)] : Self.parseMessageSegments(content)
+        return HStack {
+
+            VStack(alignment: .leading, spacing: 8) {
+                if let imageURL {
+                    ChatPhotoPreview(url: imageURL)
+                } else if hasImage {
+                    Label("صورة مرفقة", systemImage: "photo.fill")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.22), in: Capsule())
+                }
+
+                if let thinking = thinking, !thinking.isEmpty {
+                    DisclosureGroup("تفكير النموذج") {
+                        Text(thinking)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 4)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .tint(.cyan)
+                    .padding(8)
+                    .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                ForEach(segments) { seg in
+                    switch seg.kind {
+                    case .code:
+                        codeBlockCard(code: seg.text, language: seg.language)
+                    case .table:
+                        markdownTableCard(rows: seg.rows)
+                    case .text:
+                        if !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if isUser {
+                                Text(seg.text)
+                                    .textSelection(.enabled)
+                                    .multilineTextAlignment(.leading)
+                            } else {
+                                formattedTextBlock(seg.text)
+                            }
+                        }
+                    }
+                }
+
+                if !isUser && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    HStack(spacing: 12) {
+                        if let tps = tokensPerSec, tps > 0 {
+                            Text(String(format: "%.1f tok/s", tps))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button { voice.speak(content, language: language, identifier: voiceID, speed: speechRate) } label: {
+                            Image(systemName: "speaker.wave.2").font(.footnote)
+                        }.buttonStyle(.plain).accessibilityLabel("قراءة الرد")
+                        Button {
+                            UIPasteboard.general.string = content
+                            session.statusBanner = "تم نسخ الرد!"
+                        } label: {
+                            Label("نسخ", systemImage: "doc.on.doc")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+
+                        if showRegenerate {
+                            Button {
+                                regenerateLastReply()
+                            } label: {
+                                Label("إعادة توليد", systemImage: "arrow.clockwise")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.cyan)
+                        }
+                    }
+                }
+            }
+            .lineSpacing(4)
+            .padding(.horizontal, isUser ? 16 : 2)
+            .padding(.vertical, isUser ? 11 : 0)
+            .background(isUser ? Color(.secondarySystemBackground) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 21, style: .continuous))
+            .foregroundStyle(Color.primary)
+            if isUser { Spacer(minLength: 42) }
+        }
+    }
+
+
+}
+
+private struct ChatPhotoPreview: View {
+    let url: URL
+    @State private var photo: UIImage?
+    @State private var expanded = false
+
+    var body: some View {
+        Group {
+            if let photo {
+                Button { expanded = true } label: {
+                    Image(uiImage: photo).resizable().scaledToFit()
+                        .frame(maxWidth: 210, maxHeight: 180)
+                        .clipShape(RoundedRectangle(cornerRadius: 15))
+                }.buttonStyle(.plain).accessibilityLabel("عرض الصورة المرفقة")
+                    .sheet(isPresented: $expanded) {
+                        NavigationStack {
+                            Image(uiImage: photo).resizable().scaledToFit()
+                                .toolbar { Button("إغلاق") { expanded = false } }
+                        }
+                    }
+            } else {
+                Label("صورة مرفقة", systemImage: "photo").font(.caption)
+            }
+        }
+        .task(id: url) {
+            let bytes = await Task.detached(priority: .utility) { [url] in try? Data(contentsOf: url) }.value
+            if !Task.isCancelled, let bytes { photo = UIImage(data: bytes) }
+        }
+    }
+}

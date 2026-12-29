@@ -1,0 +1,76 @@
+{
+  "sourceLanguage": "ar",
+  "strings": {
+    "النماذج": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "النماذج" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Models" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Modelle" } }
+      }
+    },
+    "المحادثة": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "المحادثة" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Chat" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Chat" } }
+      }
+    },
+    "الاستوديو": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "الاستوديو" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Studio" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Studio" } }
+      }
+    },
+    "الوكيل": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "الوكيل" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Agent" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Agent" } }
+      }
+    },
+    "الجلسة": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "الجلسة" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Session" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Sitzung" } }
+      }
+    },
+    "إغلاق": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "إغلاق" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Close" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Schließen" } }
+      }
+    },
+    "إلغاء": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "إلغاء" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Cancel" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Abbrechen" } }
+      }
+    },
+    "حفظ في الصور": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "حفظ في الصور" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Save to Photos" } },
+        "de": { "stringUnit": { "state": "translated", "value": "In Fotos sichern" } }
+      }
+    },
+    "مشاركة": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "مشاركة" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Share" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Teilen" } }
+      }
+    },
+    "الذاكرة والإضافات": {
+      "localizations": {
+        "ar": { "stringUnit": { "state": "translated", "value": "الذاكرة والإضافات" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Memory & Plugins" } },
+        "de": { "stringUnit": { "state": "translated", "value": "Speicher & Plugins" } }
+      }
+    }
+  },
+  "version": "1.0"
+}

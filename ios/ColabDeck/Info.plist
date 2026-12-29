@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ar</string>
+	<key>CFBundleDisplayName</key>
+	<string>ColabDeck Lab</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>DeckYouTubeClient</key>
+	<string>$(YOUTUBE_CLIENT_PREFIX)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.colabdeck.buildlab.connect</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>colabdeck</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>يحتاج ColabDeck إلى الوصول للشبكة المحلية للاتصال بكمبيوترك المنزلي أو خادم Ollama على نفس شبكة Wi-Fi.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>استخدام الميكروفون لإملاء رسائلك عند الضغط على زر الصوت.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>تحويل كلامك إلى مسودة. قد تُرسل Apple الصوت إلى خوادمها إذا لم يتوفر التعرف المحلي.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>يحتاج ColabDeck إلى الكاميرا لمسح رمز QR والربط السريع بجلسة Google Colab.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>يحتاج ColabDeck إلى إذن حفظ فيديوهات 2.5D المولّدة في مكتبة الصور.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>يحتاج ColabDeck لاختيار صورة من مكتبتك لتحويلها إلى فيديو 2.5D Parallax.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>fetch</string>
+	</array>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+</dict>
+</plist>

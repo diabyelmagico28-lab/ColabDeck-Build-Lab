@@ -1,0 +1,62 @@
+name: ColabDeck
+packages:
+  GoogleSignIn:
+    url: https://github.com/google/GoogleSignIn-iOS
+    from: 9.0.0
+options:
+  bundleIdPrefix: com.colabdeck
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    SWIFT_STRICT_CONCURRENCY: targeted
+    MARKETING_VERSION: "3.2.0"
+    CURRENT_PROJECT_VERSION: "5"
+    YOUTUBE_CLIENT_PREFIX: ""
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+targets:
+  ColabDeck:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    dependencies:
+      - package: GoogleSignIn
+        product: GoogleSignIn
+    sources:
+      - path: ColabDeck
+        excludes:
+          - "**/*.md"
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.colabdeck.buildlab
+        PRODUCT_NAME: ColabDeck
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_FILE: ColabDeck/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        SUPPORTS_MACCATALYST: "NO"
+      configs:
+        Release:
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+          DEPLOYMENT_POSTPROCESSING: "YES"
+          STRIP_INSTALLED_PRODUCT: "YES"
+          STRIP_SWIFT_SYMBOLS: "YES"
+          STRIP_STYLE: non-global
+          COPY_PHASE_STRIP: "YES"
+    postBuildScripts:
+      - name: Inject Optional YouTube OAuth URL Scheme
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ -n "${YOUTUBE_CLIENT_PREFIX}" ] && [ "${YOUTUBE_CLIENT_PREFIX}" != "disabled" ]; then
+            PLIST="${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1 dict" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes array" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes:0 string com.googleusercontent.apps.${YOUTUBE_CLIENT_PREFIX}" "$PLIST" 2>/dev/null || true
+          fi
