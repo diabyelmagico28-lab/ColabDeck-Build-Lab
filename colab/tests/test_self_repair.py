@@ -85,12 +85,17 @@ class SelfRepair(unittest.TestCase):
             shutil.copyfile(base/name,to)
         name=core.PAYLOADS["CORE_B64"]
         before=self.project.data(name).decode()
-        self.project.save(name,before,before+"\n# review-test\n")
+        # A tail-only append may change only a few compressed blocks in an
+        # already-synchronized launcher; exercise compression near the start.
+        after="# review-test\n"+before
+        self.project.save(name,before,after)
         self.project.sync_notebooks()
         self.project.check()
         visible=self.project.review_diff()
         self.assertIn("verified embedded bytes",visible)
         self.assertIn("review-test",visible)
+        for fingerprint in (core.sha(before.encode()), core.sha(after.encode())):
+            self.assertEqual(visible.count(fingerprint), len(core.NOTEBOOKS))
         self.assertLess(len(visible),20000)
         self.assertGreater(len(self.project.diff()),len(visible)*5)
 

@@ -36,9 +36,13 @@ class DevelopmentTests(unittest.TestCase):
     def test_recall_and_compaction(self):
         state={"tasks":[{"title":"API","status":"done","summary":"Keep old endpoint","files":["app.py"]}],
                "notes":["remember"],"errors":["old"],"history":[]}
-        for n in range(30):
+        # The expanded memory keeps 128 deduplicated records, not the legacy 16.
+        # Exercise eviction beyond the new limit instead of just relaxing the assertion.
+        for n in range(140):
             core.remember(state, "read_file", {"path":"app.py"}, None, str(n))
-        self.assertLessEqual(len(state["memory"]),16)
+        self.assertEqual(len(state["memory"]), 128)
+        self.assertEqual(state["memory"][0]["result"], "12")
+        self.assertEqual(state["memory"][-1]["result"], "139")
         self.assertIn("Keep old endpoint",str(core.recall(state,"app.py")))
         self.assertNotIn("private-value", str(core.recall({"tasks":[],"notes":["token=private-value"]},"")))
         self.assertLessEqual(sum(len(x["content"]) for x in core.bounded(

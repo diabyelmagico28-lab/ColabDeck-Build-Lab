@@ -408,7 +408,8 @@ class AppFactoryUpgradeTests(unittest.TestCase):
                 colab_agent.SNAPSHOTS_DIR = Path(tmp) / "snaps"
                 colab_agent.WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
                 colab_agent.TEST_MODE = False
-                colab_agent.STATE.save_agent_runs = lambda: None
+                save_calls = []
+                colab_agent.STATE.save_agent_runs = lambda *, strict=False: save_calls.append(strict)
 
                 # 1) Loop stagnation guard (3 identical list_files calls -> loop_guard)
                 loop_seq = iter([
@@ -432,6 +433,7 @@ class AppFactoryUpgradeTests(unittest.TestCase):
                 colab_agent._run_agent_workflow(rid_loop, req_loop)
                 run_loop = colab_agent.STATE.agent_runs[rid_loop]
                 self.assertEqual(run_loop["status"], "completed")
+                self.assertTrue(any(save_calls), "checkpoint must use strict persistence")
                 self.assertTrue(any(s.get("status") == "loop_guard" for s in run_loop["steps"]))
 
                 # 2) Batched budget (max_steps=2, auto_continue_batches=1 -> total budget 4)
