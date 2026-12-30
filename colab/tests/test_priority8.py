@@ -8,6 +8,7 @@ import colab_agent as a
 class Priority(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(a, "MEDIA_DIR", root))
         self.enterContext(patch.object(a, "AGENT_RUNS_FILE", root / "runs.json"))
         self.enterContext(patch.object(a, "_prune_storage"))
         self.enterContext(patch.object(a.STATE, "agent_runs", {}))
@@ -15,6 +16,7 @@ class Priority(unittest.TestCase):
         self.req = a.AgentRunRequest(goal="inspect", model="local")
         self.rid = a.start_agent_run(self.req)["run_id"]
         self.run = a.STATE.agent_runs[self.rid]
+        self.assertEqual(self.run["workspace_id"], (root / "workspace-id.txt").read_text("ascii"))
 
     def test_push(self):
         with patch.object(a,"_PUSH_URL","https://example.invalid/push"), patch.object(a,"_PUSH_SECRET","x"*40), patch.object(a,"_push_device",None), patch.object(a._push_pool,"submit") as send:
