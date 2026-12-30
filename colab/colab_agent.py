@@ -122,6 +122,26 @@ _AUTH_MAX_FAILURES = 10
 _AUTH_WINDOW_SEC = 60.0
 _AUTH_MAX_TRACKED_IPS = 2048
 _CATALOG_REV = "2026.12.29.1"
+def _record_run_event(run):
+    """Persist only transition metadata alongside the authoritative snapshot."""
+    journal = run.setdefault("_events", [])
+    steps = run.get("steps") or []
+    action = (run.get("pending_action") or {}).get("action_id")
+    event = dict(status=run.get("status"), action_id=action, count=len(steps),
+                 last_step=steps[-1].get("id") if steps else None,
+                 final=bool(run.get("final_answer")), decision=run.get("approval_receipt"))
+    last = journal[-1] if journal else {}
+    if last and all(last.get(k) == v for k,v in event.items()):
+        return
+    kind = ("decision" if event["decision"] != last.get("decision") else
+            "final" if event["final"] and not last.get("final") else
+            "approval" if action and action != last.get("action_id") else
+            "step" if event["count"] != last.get("count",0) else "status")
+    run["event_cursor"] = uuid.uuid4().hex
+    journal.append(dict(event, kind=kind, cursor=run["event_cursor"]))
+    del journal[:-128]
+
+
 def _atomic_json(target, data):
     target.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as out:
@@ -619,6 +639,39 @@ APPROVAL_REQUIRED_TOOLS = {
 }
 
 
+_PUSH_URL = os.environ.get("COLABDECK_PUSH_RELAY", "")
+_PUSH_SECRET = os.environ.pop("COLABDECK_PUSH_SECRET", "")
+_push_device = None
+_push_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="push")
+
+
+def _send_push(device, payload):
+    try:
+        import httpx
+        if device != _push_device or not _PUSH_URL.startswith("https://") or not _is_public_url(_PUSH_URL):
+            return
+        result = httpx.post(_PUSH_URL, json=dict(payload,device=device),
+                            headers={"Authorization":"Bearer "+_PUSH_SECRET},
+                            timeout=6, follow_redirects=False, trust_env=False)
+        if result.status_code != 200:
+            AUDIT_LOG.warning("Notification rejected (%d)",result.status_code)
+    except Exception as exc:
+        AUDIT_LOG.warning("Notification failed (%s)",type(exc).__name__)
+
+
+def _push_event(rid, run):
+    if not _push_device or not run.get("workspace_id"):
+        return
+    event = run["_events"][-1]
+    if (event["kind"]=="approval" or
+        (event["status"] in ("completed","failed") and event["kind"] in ("status","final"))):
+        try:
+            _push_pool.submit(_send_push, _push_device, dict(run=rid,workspace=run["workspace_id"],
+                              state=event["status"],event=event["cursor"]))
+        except RuntimeError:
+            AUDIT_LOG.warning("Push queue unavailable")
+
+
 class RuntimeState:
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -679,6 +732,8 @@ class RuntimeState:
                             snap = clean["checkpoint"].get("req_snapshot")
                             if isinstance(snap, dict):
                                 snap.pop("github_token", None)
+                        if clean.get("event_cursor"):
+                            _record_run_event(clean)
                         loaded[str(rid)] = clean
                     self.agent_runs = loaded
             except Exception as exc:
@@ -696,7 +751,12 @@ class RuntimeState:
                 )
                 items = items[:30] + [(key, run) for key, run in items[30:] if run.get("status") in ("queued","running","awaiting_approval","paused")]
                 sanitized: Dict[str, Any] = {}
+                transitions = []
                 for rid, r in items:
+                    before = r.get("event_cursor")
+                    _record_run_event(r)
+                    if _push_device and before != r.get("event_cursor"):
+                        transitions.append((rid,r))
                     copy_r = copy.deepcopy(r)
                     copy_r.pop("github_token", None)
                     ckpt = copy_r.get("checkpoint")
@@ -704,6 +764,8 @@ class RuntimeState:
                         ckpt["req_snapshot"].pop("github_token", None)
                     sanitized[rid] = copy_r
                 _atomic_json(AGENT_RUNS_FILE, sanitized)
+                for rid,run in transitions:
+                    _push_event(rid,run)
         except Exception as exc:
             AUDIT_LOG.warning("save runs: %s", type(exc).__name__)
             if strict:
@@ -946,6 +1008,17 @@ class SkillSaveRequest(BaseModel):
 
 
 class AgentRunRequest(BaseModel):
+    access_mode: Literal["plan", "edit"] = "edit"
+
+    @model_validator(mode="after")
+    def _validate_access(self):
+        if self.access_mode == "plan":
+            allowed = {"read_file","list_files","search_files","git_status_diff","github_inspect"}
+            if self.mode == "develop" or not self.enabled_tools or not set(self.enabled_tools) <= allowed:
+                raise ValueError("Plan mode permits inspection tools only.")
+        return self
+
+    request_id: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_-]{8,120}$")
     goal: str = Field(..., min_length=2, max_length=3000)
     model: str = Field(..., min_length=1, max_length=200)
     mode: Literal["single", "team", "orchestrator", "develop"] = "team"
@@ -996,7 +1069,62 @@ class GeminiClaimRequest(BaseModel):
     action_id: str = Field(min_length=1, max_length=80)
 
 
+class PushDevice(BaseModel):
+    device: str = Field(pattern=r"^[a-f0-9]{32,512}$")
+    enabled: bool = True
+
+
+@app.post("/api/push/device", dependencies=[Depends(verify_token)])
+def register_push(req: PushDevice):
+    global _push_device
+    with STATE.lock:
+        if not req.enabled:
+            if _push_device == req.device:
+                _push_device = None
+        elif (not _PUSH_URL.startswith("https://") or len(_PUSH_SECRET)<32):
+            raise HTTPException(503,"Push relay not configured.")
+        else:
+            _push_device = req.device
+    return {"enabled":req.enabled}
+
+
+_pair_ticket = None
+
+
+@app.post("/api/pair/issue", dependencies=[Depends(verify_token)])
+def issue_pairing():
+    global _pair_ticket
+    code = secrets.token_urlsafe(32)
+    with STATE.lock:
+        _pair_ticket = (code, time.monotonic()+300)
+    return {"code":code, "expires_in":300}
+
+
+def _claim_pair(code):
+    global _pair_ticket
+    with STATE.lock:
+        if (_pair_ticket and time.monotonic() < _pair_ticket[1] and code.isascii()
+                and hmac.compare_digest(code, _pair_ticket[0])):
+            _pair_ticket = None
+            return AUTH_TOKEN
+    raise HTTPException(401, "Pairing code invalid or expired.")
+
+
+@app.post("/api/pair/exchange")
+def exchange_pairing(request: Request, authorization: Optional[str] = Header(default=None)):
+    from fastapi.responses import JSONResponse
+    key = _auth_client_key(request)
+    _check_auth_rate_limit(key)
+    try:
+        token = _claim_pair(authorization[5:] if authorization and authorization.startswith("Pair ") else "")
+    except HTTPException:
+        _record_auth_failure(key)
+        raise
+    return JSONResponse({"token":token}, headers={"Cache-Control":"no-store"})
+
+
 class AgentApprovalRequest(BaseModel):
+    acp_response: Optional[Dict[str, Any]] = None
     approved: bool
     note: Optional[str] = None
     action_id: Optional[str] = None
@@ -2954,7 +3082,7 @@ def _make_sandbox_preexec(timeout_sec: int) -> Any:
 
 def _sanitized_command_env() -> Dict[str, str]:
     blocked = {"COLABDECK_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"}
-    return {k: v for k, v in os.environ.items() if k not in blocked}
+    return {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith("COLABDECK_PUSH_")}
 
 
 def _sanitize_secret(text: str, secret: Optional[str]) -> str:
@@ -6746,6 +6874,10 @@ def _local_only(text):
 
 
 def _project_followup(norm, users, result, run_ids):
+    if re.fullmatch(r"(?:لو سمحت )?(?:وقف|اوقف|بطل) متابعه (?:البناء|البيلد|(?:ال)?build)", norm):
+        result.update(intent_category="project_followup", suggested_action="stop_build_tracking",
+                      reason_ar="إيقاف متابعة البناء فقط، دون إلغاء البناء أو المهمة.")
+        return result
     status = re.fullmatch(r"(?:هل )?(?:في|فيه|فاضل) (?:مهام|حاجه|حاجات) (?:تاني|تانيه|باقيه)(?: كده)?", norm)
     build = re.fullmatch(r"(?:تمام )?(?:ابني|اعمل build|شغل البناء)(?: و(?:انشي|انشئ|انشا|اعمل)(?: (?:ال)?ipa)?)?(?: الاول| بس| فقط)?", norm)
     push = re.fullmatch(r"(?:تمام )?ارفع (?:ع|علي) (?:الحاويه العامه|المستودع العام|الريبو العام)(?: الموجوده?)?(?: بس| فقط)?", norm)
@@ -7463,6 +7595,53 @@ def _extension(name, args):
 _PROTECT_MOBILE_EDIT = ContextVar("protect_mobile_edit", default=False)
 
 
+_terminal_owner = ContextVar("terminal_owner", default=None)
+_terminal_lock = threading.Lock()
+_terminal_buffers = {}
+
+
+def _terminal_append(run_id, text, secret=None):
+    if not run_id:
+        return
+    clean = re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "", text)
+    clean = _sanitize_secret(_sanitize_secret(clean, AUTH_TOKEN), secret)
+    lines = []
+    for line in clean.splitlines():
+        if (agent_core.SECRET.search(line) or re.search(
+                r"(?i)bearer\s|authorization|(?:password|secret|token|api[_-]?key|cookie)[\"' ]*\s*[:=]|private key", line)):
+            line = "[REDACTED]"
+        lines.append((uuid.uuid4().hex, line[:512]))
+    if not lines:
+        return
+    with _terminal_lock:
+        tail = _terminal_buffers.pop(run_id, [])
+        _terminal_buffers[run_id] = (tail + lines)[-200:]
+        if len(_terminal_buffers)>12:
+            del _terminal_buffers[next(iter(_terminal_buffers))]
+
+
+@app.get("/api/agent/runs/{run_id}/terminal", dependencies=[Depends(verify_token)])
+def terminal_page(run_id: str, after: Optional[str] = None):
+    with STATE.lock:
+        run = STATE.agent_runs.get(run_id)
+        if not run:
+            raise HTTPException(404, "Unknown run.")
+        workspace = run.get("workspace_id")
+    with _terminal_lock:
+        rows = _terminal_buffers.get(run_id, [])
+        start = next((i+1 for i,row in enumerate(rows) if row[0]==after), 0)
+        return dict(runID=run_id,workspaceID=workspace,reset=not start,
+                    cursor=rows[-1][0] if rows else None,lines=[line for _,line in rows[start:]])
+
+
+def _run_scoped_tool(run_id, name, args, github_token):
+    key = _terminal_owner.set(run_id)
+    try:
+        return _workflow_tool(name, args, github_token)
+    finally:
+        _terminal_owner.reset(key)
+
+
 def _workflow_tool(name, args, github_token):
     token = _PROTECT_MOBILE_EDIT.set(True)
     try:
@@ -7712,14 +7891,23 @@ def _execute_tool(tool_name: str, args: Dict[str, Any], github_token: Optional[s
         chunks: List[bytes] = []
         total = 0
 
+        owner = _terminal_owner.get()
         def _drain() -> None:
             nonlocal total
+            partial = b""
             assert proc.stdout is not None
             try:
                 while True:
-                    block = proc.stdout.read(4096)
+                    block = getattr(proc.stdout, "read1", proc.stdout.read)(4096)
                     if not block:
+                        if owner and partial:
+                            _terminal_append(owner, partial.decode("utf-8", "replace"), github_token)
                         break
+                    if owner and total < max_bytes:
+                        lines = (partial + block[:max_bytes-total]).split(b"\n")
+                        partial = lines.pop()
+                        if lines:
+                            _terminal_append(owner, b"\n".join(lines).decode("utf-8","replace"), github_token)
                     if total < max_bytes:
                         take = block[: max_bytes - total]
                         chunks.append(take)
@@ -7747,6 +7935,7 @@ def _execute_tool(tool_name: str, args: Dict[str, Any], github_token: Optional[s
                 proc.stdout.close()
             except Exception as exc:
                 AUDIT_LOG.warning("Nonfatal %s at line %d", type(exc).__name__, exc.__traceback__.tb_lineno)
+        _terminal_append(owner, "exit=timeout" if timed_out else f"exit={proc.returncode}")
         out = b"".join(chunks).decode("utf-8", errors="replace").strip()[:4000]
         if timed_out:
             return f"exit=timeout\nCommand exceeded {timeout_sec}s limit and was terminated.\n{out}", None
@@ -8533,6 +8722,13 @@ def _agent_inference(run_id: str, model: str, messages: List[Dict[str, Any]], *,
         raise AgentInferenceInterrupted("Local provider unavailable. Resume on the same workspace when ready.") from exc
 
 
+def _run_constraints(req):
+    # Never use a previous tool decision as permission to publish or build.
+    return dict(references=_plan_refs(req.goal), local_only=_local_only(req.goal),
+                project=req.repo_subdir, require_approval=req.require_approval,
+                build_approved=False, push_approved=False)
+
+
 def _save_run_checkpoint(
     run_id: str,
     req: AgentRunRequest,
@@ -8558,6 +8754,7 @@ def _save_run_checkpoint(
         "phase": phase,
         "unresolved": sorted(unresolved),
         "architecture": _RUN_LAYOUT.get(),
+        "constraints": _run_constraints(req),
         "req_snapshot": _req_snapshot_without_secret(req),
         "history": [dict(m, content=clean_checkpoint_text(m["content"])) for m in retained],
         "step_index": step_index,
@@ -9186,6 +9383,8 @@ def _run_developer(run_id, req, ecc):
 
 @app.post("/api/agent/develop", dependencies=[Depends(verify_token)])
 def start_development(req: AgentRunRequest):
+    if req.access_mode == "plan":
+        raise HTTPException(403, "Plan mode cannot start development.")
     if agent_core.SECRET.search(req.goal):
         raise HTTPException(422,"لا تضع مفاتيح في الطلب")
     req.mode = "develop"
@@ -9868,7 +10067,7 @@ def _run_agent_workflow(
                     if tool_name == "browser_edit":
                         out, media_job = "Text staged in browser. User must verify and save manually.", None
                     else:
-                        out, media_job = _workflow_tool(tool_name, args, req.github_token)
+                        out, media_job = _run_scoped_tool(run_id, tool_name, args, req.github_token)
                     failed = _track_result(unresolved, tool_name, args, out)
                     _ecc_record(run_id, req, tool_name, args, failed)
                     if media_job:
@@ -10047,7 +10246,7 @@ def _run_agent_workflow(
             if tool_name == "browser_edit":
                 out, media_job = "Text staged in browser. User must verify and save manually. No save confirmed.", None
             else:
-                out, media_job = _workflow_tool(tool_name, args, req.github_token)
+                out, media_job = _run_scoped_tool(run_id, tool_name, args, req.github_token)
             failed = _track_result(unresolved, tool_name, args, out)
             _ecc_record(run_id,req,tool_name,args,failed)
             if media_job:
@@ -10178,6 +10377,13 @@ def _workspace_identity():
         return None
 
 
+@app.get("/api/tunnel/probe")
+def tunnel_probe(nonce: str):
+    if not re.fullmatch(r"[a-f0-9]{32}",nonce):
+        raise HTTPException(400,"Invalid probe")
+    return {"proof":hmac.new(AUTH_TOKEN.encode(),("colabdeck-route-v1:"+nonce).encode(),hashlib.sha256).hexdigest()}
+
+
 def _active_agent_count():
     with STATE.lock:
         active = {rid for rid, run in STATE.agent_runs.items()
@@ -10205,6 +10411,7 @@ def get_health() -> Dict[str, Any]:
         "status": "ok",
         "storage_warning": _storage_notice(),
         "workspace_id": _workspace_identity(),
+        "tunnel_origins": os.environ.get("COLABDECK_VERIFIED_ORIGINS","").split()[:6],
         "active_agent_runs": _active_agent_count(),
         "catalog_version": next(iter(load_catalog()), {}).get("catalog_version", "legacy"),
         "backend": BACKEND_NAME,
@@ -12554,6 +12761,7 @@ def _agent_progress(run: Dict[str, Any]) -> Dict[str, Any]:
 
 def _with_run_progress(run):
     # The caller passes a detached snapshot. No journal disk read under STATE.lock.
+    run.pop("_events", None)
     return dict(run,progress=_agent_progress(run))
 
 
@@ -12597,8 +12805,30 @@ def start_mobile_run(req: AgentRunRequest) -> Dict[str, Any]:
     return start_agent_run(req)
 
 
+def _matching_start(key, fingerprint):
+    # Caller holds STATE.lock. Receipts live with the persisted run.
+    for run in STATE.agent_runs.values():
+        if run.get("request_id") == key:
+            if run.get("workspace_id") != _workspace_identity() or run.get("request_hash") != fingerprint:
+                raise HTTPException(409, "Request ID already used for another operation.")
+            return copy.deepcopy(run)
+    return None
+
+
 @app.post("/api/agent/run", dependencies=[Depends(verify_token)])
 def start_agent_run(req: AgentRunRequest) -> Dict[str, Any]:
+    # Hash before model selection and diagnostics, which can change across retries.
+    fingerprint = None
+    if req.request_id:
+        identity = _req_snapshot_without_secret(req)
+        if req.access_mode == "edit":
+            identity.pop("access_mode", None)  # Preserve receipts issued before plan mode.
+        canonical = json.dumps(identity, sort_keys=True, ensure_ascii=False)
+        fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
+        with STATE.lock:
+            existing = _matching_start(req.request_id, fingerprint)
+        if existing:
+            return _with_run_progress(existing)
     req.model = _choose_local(req.model, req.goal)
     if req.fallback_model and req.model.startswith("gemini:"):
         raise HTTPException(422, "Gemini fallback requires a local primary model.")
@@ -12617,61 +12847,80 @@ def start_agent_run(req: AgentRunRequest) -> Dict[str, Any]:
     if req.mode == "team":
         req.require_approval = True
     with STATE.lock:
-        active_runs = sum(
-            1 for r in STATE.agent_runs.values() if r.get("status") in ("queued", "running", "awaiting_approval")
-        )
-        if active_runs >= 3:
-            raise HTTPException(status_code=429, detail="Too many concurrent agent runs.")
-        run_id = f"agent_{uuid.uuid4().hex[:10]}"
-        now = time.time()
-        run_state: Dict[str, Any] = {
-            "run_id": run_id,
-            "workspace_id": _workspace_identity(),
-            "status": "queued",
-            "mode": req.mode,
-            "goal": req.goal,
-            "model": req.model,
-            "fallback_model": req.fallback_model,
-            "token_budget": req.token_budget,
-            "tokens_used": 0,
-            "token_estimated_calls": 0,
-            "last_inference_model": None,
-            "selected_agents": list(req.selected_agents),
-            "active_agent": None,
-            "paused": False,
-            "pause_requested": False,
-            "can_resume": False,
-            "can_retry": False,
-            "steps": [],
-            "pending_action": None,
-            "final_answer": None,
-            "media_id": None,
-            "media_url": None,
-            "mime_type": None,
-            "error": None,
-            "cancelled": False,
-            "checkpoint": {
-                "req_snapshot": _req_snapshot_without_secret(req),
-                "history": [],
-                "step_index": 0,
-                "agent_index": 0,
-                "plan_text": "",
-                "final_answer": "",
-            },
-            "created_at": now,
-            "updated_at": now,
-        }
-        STATE.agent_runs[run_id] = run_state
-    STATE.save_agent_runs()
+        # Recheck under the insertion lock after potentially slow model discovery.
+        existing = _matching_start(req.request_id, fingerprint) if req.request_id else None
+        if not existing:
+            run_state = _reserve_agent_run(req, fingerprint)
+    if existing:
+        return _with_run_progress(existing)
     _prune_storage()
-    _submit_agent_workflow(run_id, req)
+    _submit_agent_workflow(run_state["run_id"], req)
     with STATE.lock:
-        snapshot=copy.deepcopy(run_state)
+        snapshot = copy.deepcopy(run_state)
     return _with_run_progress(snapshot)
 
 
+def _reserve_agent_run(req, fingerprint):
+    # Caller holds STATE.lock until the receipt has been saved.
+    active_runs = sum(
+        1 for r in STATE.agent_runs.values() if r.get("status") in ("queued", "running", "awaiting_approval")
+    )
+    if active_runs >= 3:
+        raise HTTPException(status_code=429, detail="Too many concurrent agent runs.")
+    run_id = f"agent_{uuid.uuid4().hex[:10]}"
+    now = time.time()
+    run_state: Dict[str, Any] = {
+        "run_id": run_id,
+        "workspace_id": _workspace_identity(),
+        "status": "queued",
+        "mode": req.mode,
+        "access_mode": req.access_mode,
+        "goal": req.goal,
+        "model": req.model,
+        "fallback_model": req.fallback_model,
+        "token_budget": req.token_budget,
+        "tokens_used": 0,
+        "token_estimated_calls": 0,
+        "last_inference_model": None,
+        "selected_agents": list(req.selected_agents),
+        "active_agent": None,
+        "paused": False,
+        "pause_requested": False,
+        "can_resume": False,
+        "can_retry": False,
+        "steps": [],
+        "pending_action": None,
+        "final_answer": None,
+        "media_id": None,
+        "media_url": None,
+        "mime_type": None,
+        "error": None,
+        "cancelled": False,
+        "checkpoint": {
+            "req_snapshot": _req_snapshot_without_secret(req),
+            "constraints": _run_constraints(req),
+            "history": [],
+            "step_index": 0,
+            "agent_index": 0,
+            "plan_text": "",
+            "final_answer": "",
+        },
+        "created_at": now,
+        "updated_at": now,
+    }
+    if req.request_id:
+        run_state.update(request_id=req.request_id, request_hash=fingerprint)
+    STATE.agent_runs[run_id] = run_state
+    try:
+        STATE.save_agent_runs(strict=bool(req.request_id))
+    except OSError as exc:
+        STATE.agent_runs.pop(run_id, None)
+        raise HTTPException(503, "Cannot persist task receipt.") from exc
+    return run_state
+
+
 @app.get("/api/agent/runs/{run_id}", dependencies=[Depends(verify_token)])
-def get_agent_run(run_id: str, after_step: Optional[str] = None) -> Dict[str, Any]:
+def get_agent_run(run_id: str, after_step: Optional[str] = None, after_event: Optional[str] = None) -> Dict[str, Any]:
     # Logs are append-only. Unknown/ambiguous cursors return a full snapshot, never a guessed offset.
     with STATE.lock:
         run = STATE.agent_runs.get(run_id)
@@ -12680,19 +12929,77 @@ def get_agent_run(run_id: str, after_step: Optional[str] = None) -> Dict[str, An
         steps = run.get("steps", [])
         total = len(steps)
         hits = [i for i, step in enumerate(steps) if step.get("id") == after_step] if after_step else []
-        if len(hits) == 1:
-            snapshot = copy.deepcopy({k:v for k,v in run.items() if k not in ("steps","checkpoint")})
+        journal = run.get("_events", [])
+        index = next((i for i,e in enumerate(journal) if e["cursor"] == after_event), None)
+        reset = after_event is not None and index is None
+        if len(hits) == 1 and not reset:
+            snapshot = copy.deepcopy({k:v for k,v in run.items() if k not in ("steps","checkpoint","_events")})
             snapshot["steps"] = copy.deepcopy(steps[hits[0]+1:])
             snapshot["after_step"] = after_step
             checkpoint = run.get("checkpoint") or {}
             snapshot["checkpoint"] = {k:checkpoint[k] for k in ("phase","step_index") if k in checkpoint}
         else:
             snapshot = copy.deepcopy(run)
+        if after_event is not None:
+            snapshot["event_reset"] = reset
+            snapshot["events"] = [] if reset else copy.deepcopy(journal[index+1:])
     result = _with_run_progress(snapshot)
     if after_step:
         result.pop("checkpoint", None)
         result["progress"]["operation_count"] = total
     return result
+
+
+def _acp_params(method, params):
+    try:
+        from acp.schema import RequestPermissionRequest, SessionNotification
+    except ImportError as exc:
+        raise HTTPException(503, "Install agent-client-protocol to enable ACP.") from exc
+    schema = {"session/update": SessionNotification,
+              "session/request_permission": RequestPermissionRequest}.get(method)
+    if not schema:
+        raise ValueError("Unsupported ACP method")
+    return schema.model_validate(params).model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+@app.get("/api/agent/runs/{run_id}/acp", dependencies=[Depends(verify_token)])
+def acp_activity(run_id: str, after_event: Optional[str] = None):
+    # Read-only projection. Replayed messages never dispatch a tool or grant consent.
+    snapshot = get_agent_run(run_id, after_event=after_event)
+    replay = after_event is None or snapshot.get("event_reset", False)
+    changes = snapshot.get("events", [])
+    messages = []
+
+    def emit(method, params, request_id=None):
+        params["sessionId"] = run_id
+        message = dict(jsonrpc="2.0", method=method, params=_acp_params(method, params))
+        if request_id:
+            message["id"] = request_id
+        messages.append(message)
+
+    steps = snapshot.get("steps", [])
+    changed = {event["last_step"] for event in changes if event["kind"] == "step" and event.get("last_step")}
+    for step in steps:
+        if not step.get("tool") or (not replay and step["id"] not in changed):
+            continue
+        status = {"ok":"completed", "failed":"failed", "blocked":"failed",
+                  "rejected":"failed"}.get(step.get("status"))
+        update = dict(sessionUpdate="tool_call", toolCallId=step["id"], title=step["tool"])
+        if status:
+            update["status"] = status
+        emit("session/update", {"update":update})
+    action = snapshot.get("pending_action") or {}
+    if (snapshot.get("status") == "awaiting_approval" and action.get("action_id")
+            and (replay or any(e["kind"]=="approval" for e in changes))):
+        emit("session/request_permission", dict(
+            toolCall=dict(toolCallId=action["action_id"], title=action["tool"]),
+            options=[dict(optionId="allow", kind="allow_once", name="Allow once"),
+                     dict(optionId="reject", kind="reject_once", name="Reject")]), action["action_id"])
+    if snapshot.get("final_answer") and (replay or any(e["kind"]=="final" for e in changes)):
+        emit("session/update", dict(update=dict(sessionUpdate="agent_message_chunk",
+             content=dict(type="text", text=snapshot["final_answer"]))))
+    return dict(cursor=snapshot.get("event_cursor"), workspaceID=snapshot.get("workspace_id"),
+                replay=replay, messages=messages)
 
 
 @app.post("/api/agent/runs/{run_id}/claim-gemini", dependencies=[Depends(verify_token)])
@@ -12716,6 +13023,20 @@ def claim_gemini_action(run_id: str, req: GeminiClaimRequest):
 
 @app.post("/api/agent/runs/{run_id}/approve", dependencies=[Depends(verify_token)])
 def approve_agent_action(run_id: str, req: AgentApprovalRequest) -> Dict[str, Any]:
+    if req.acp_response is not None:
+        response = req.acp_response
+        option = "allow" if req.approved else "reject"
+        expected = {"outcome": {"outcome": "selected", "optionId": option}}
+        if (not req.action_id or response != {"jsonrpc":"2.0", "id":req.action_id, "result":expected}):
+            raise HTTPException(409, "ACP permission response does not match this decision.")
+        try:
+            from acp.schema import RequestPermissionResponse
+        except ImportError:
+            # Older local environments still enforce exact wire equality above.
+            pass
+        else:
+            RequestPermissionResponse.model_validate(response["result"])
+
     with STATE.lock:
         ev = STATE.agent_events.get(run_id)
         if not ev:
@@ -12729,6 +13050,18 @@ def approve_agent_action(run_id: str, req: AgentApprovalRequest) -> Dict[str, An
         if (ev.is_set() or not pending or run.get("cancelled") or run.get("pause_requested") or
                 ((bound or req.action_id is not None) and req.action_id != pending.get("action_id"))):
             raise HTTPException(status_code=409, detail="This approval is stale. Refresh the run.")
+        previous = run.get("approval_receipt")
+        previous_events = list(run.get("_events", []))
+        previous_cursor = run.get("event_cursor")
+        run["approval_receipt"] = dict(action_id=pending.get("action_id"), tool=pending.get("tool"),
+                                       approved=req.approved)
+        try:
+            STATE.save_agent_runs(strict=True)
+        except OSError as exc:
+            run["approval_receipt"] = previous
+            run["_events"] = previous_events
+            run["event_cursor"] = previous_cursor
+            raise HTTPException(503, "Decision not saved.") from exc
         STATE.agent_decisions[run_id] = {"approved": req.approved, "note": req.note or "",
                                          "usage_tokens": req.usage_tokens if pending.get("tool") == "gemini_request" and req.approved else None}
         ev.set()
@@ -12765,6 +13098,12 @@ def resume_agent_run(run_id: str, body: Optional[AgentResumeRequest] = None) -> 
             raise HTTPException(status_code=404, detail="Agent run not found.")
         if run.get("status") in ("queued", "running", "awaiting_approval"):
             return copy.deepcopy(run)
+        if run.get("status") in ("failed", "cancelled") and not (
+                run.get("mode") == "develop" or run.get("inflight_action") or run.get("recovery_guard")):
+            raise HTTPException(409, "Use explicit retry for a failed or cancelled run.")
+        # A retried resume may arrive after the previous batch already finished.
+        if run.get("status") == "completed" and run.get("mode") != "develop":
+            return _with_run_progress(copy.deepcopy(run))
         ckpt = run.get("checkpoint") or {}
         stored_workspace = run.get("workspace_id")
         if stored_workspace and stored_workspace != _workspace_identity():
@@ -12796,6 +13135,14 @@ def resume_agent_run(run_id: str, body: Optional[AgentResumeRequest] = None) -> 
             raise HTTPException(422, "Token budget cannot exceed 1000000.")
         snap["token_budget"] = current_budget + extra
         req = AgentRunRequest(**snap)
+        constraints = ckpt.get("constraints")
+        if constraints:
+            if constraints.get("references") != _plan_refs(req.goal) or constraints.get("project") != req.repo_subdir:
+                raise HTTPException(409, "Checkpoint project or branch changed.")
+            if constraints.get("local_only") and not _local_only(req.goal):
+                raise HTTPException(409, "Checkpoint restrictions changed.")
+            if constraints.get("require_approval"):
+                req.require_approval = True
         ckpt = dict(ckpt, req_snapshot=_req_snapshot_without_secret(req))
         if run.get("inflight_action"):
             run["interrupted_action"] = run.pop("inflight_action")
@@ -12878,6 +13225,8 @@ def cancel_agent_run(run_id: str) -> Dict[str, Any]:
         run = STATE.agent_runs.get(run_id)
         if not run:
             raise HTTPException(status_code=404, detail="Agent run not found.")
+        if run.get("status") in ("completed", "failed", "cancelled"):
+            return {"status": run["status"], "run_id": run_id}
         run["cancelled"] = True
         run["pause_requested"] = False
         run["can_retry"] = True

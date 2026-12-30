@@ -59,7 +59,9 @@ def make_code_cell(agent_b64: str, catalog_b64: str, target: str) -> str:
 enable_rpc = False #@param {{type:"boolean"}}
 persist_on_mounted_drive = False #@param {{type:"boolean"}}
 install_video_25d_deps = True #@param {{type:"boolean"}}
-tunnel_provider = "cloudflared" #@param ["cloudflared"]
+tunnel_provider = "cloudflared" #@param ["cloudflared","zrok","frp","rathole"]
+# Optional JSON list of trusted HTTPS profiles. Do not put passwords or tokens here.
+tunnel_profiles = "" #@param {{type:"string"}}
 port = 8765 #@param {{type:"integer"}}
 
 import base64
@@ -80,6 +82,7 @@ import urllib.request
 import zlib
 from pathlib import Path
 from IPython.display import HTML, display
+_push_secret = os.environ.pop("COLABDECK_PUSH_SECRET", "")
 
 CORE_B64 = """
 {encode_payload(CORE_PATH)}
@@ -113,6 +116,8 @@ WORKSPACE_DIR = DATA_DIR / "workspace"
 WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 
 # 0. Clean up any stale ColabDeck agent or tunnel if re-running the cell
+if globals().get("tunnel_manager") is not None:
+    tunnel_manager.close()
 for key in ("tunnel_proc", "agent_proc"):
     previous = globals().get(key)
     if isinstance(previous, subprocess.Popen) and previous.poll() is None:
@@ -124,6 +129,14 @@ for key in ("tunnel_proc", "agent_proc"):
             previous.wait()
 
 # 1. Extract embedded control agent & catalog
+import runpy
+TUNNEL_B64 = """
+{encode_payload(BASE_DIR / "tunnel_manager.py")}
+"""
+tunnel_file = WORK_DIR / "tunnel_manager.py"
+tunnel_file.write_bytes(zlib.decompress(base64.b64decode(TUNNEL_B64)))
+tunnel_tools = runpy.run_path(str(tunnel_file))
+profiles = tunnel_tools["routes"](tunnel_provider, tunnel_profiles.strip() or os.environ.get("COLABDECK_TUNNELS",""))
 WORKER_B64 = """
 {encode_payload(BASE_DIR / 'rpc_worker.py')}
 """
@@ -167,6 +180,7 @@ pkg_map = [
     ("fastapi", "fastapi"),
     ("uvicorn", "uvicorn[standard]"),
     ("pydantic", "pydantic"),
+    ("acp.schema", "agent-client-protocol==1.2.0"),
     ("PIL", "pillow"),
     ("numpy", "numpy"),
     ("requests", "requests"),
@@ -258,6 +272,10 @@ else:
 TOKEN = secrets.token_urlsafe(24)
 env = os.environ.copy()
 env["COLABDECK_TOKEN"] = TOKEN
+env["COLABDECK_VERIFIED_ORIGINS"] = " ".join(p["url"] for p in profiles if "url" in p)
+# Optional operator-provided push relay. Do not pass its credential to tunnel processes.
+if _push_secret:
+    env["COLABDECK_PUSH_SECRET"] = _push_secret
 env["COLABDECK_OLLAMA_URL"] = "http://127.0.0.1:11434"
 env["COLABDECK_MEDIA_DIR"] = str(MEDIA_DIR)
 env["COLABDECK_WORKSPACE_DIR"] = str(WORKSPACE_DIR)
@@ -297,178 +315,140 @@ else:
     agent_log.close()
     raise RuntimeError("ColabDeck Agent failed to respond. Check " + str(WORK_DIR / "agent.log"))
 
-# 6. Start Cloudflare Quick Tunnel
-cf_bin = WORK_DIR / "cloudflared"
-if shutil.which("cloudflared"):
-    cf_cmd = shutil.which("cloudflared")
-else:
-    import hashlib
-    cf_tag = os.getenv("COLABDECK_CLOUDFLARED_TAG", "latest").strip() or "latest"
-    cf_api = (
-        f"https://api.github.com/repos/cloudflare/cloudflared/releases/tags/{{cf_tag}}"
-        if cf_tag != "latest"
-        else "https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
-    )
-    cf_req = urllib.request.Request(cf_api, headers={{"User-Agent": "ColabDeck-Launcher/3.2"}})
-    with urllib.request.urlopen(cf_req, timeout=30) as stream:
-        release = json.load(stream)
-    asset = next(a for a in release["assets"] if a["name"] == "cloudflared-linux-amd64")
-    expected_cf = (os.getenv("COLABDECK_CLOUDFLARED_SHA256", "").strip().lower())
-    def verified(path):
-        if not path.is_file():
-            return False
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
-        if expected_cf:
-            return actual == expected_cf
-        return "sha256:" + actual == (asset.get("digest") or "")
-    if not verified(cf_bin):
-        part = cf_bin.with_suffix(".part")
-        urllib.request.urlretrieve(asset["browser_download_url"], str(part))
-        if not verified(part):
-            part.unlink(missing_ok=True)
-            raise RuntimeError("cloudflared SHA256 mismatch or missing digest")
-        part.chmod(0o755)
-        part.replace(cf_bin)
-    cf_cmd = str(cf_bin)
+# 6. Resolve the verified Cloudflare binary only when selected.
+_cached_cf = None
+def cloudflare_binary():
+    global _cached_cf
+    if _cached_cf and Path(_cached_cf).is_file():
+        return _cached_cf
+    cf_bin = WORK_DIR / "cloudflared"
+    if shutil.which("cloudflared"):
+        cf_cmd = shutil.which("cloudflared")
+    else:
+        import hashlib
+        cf_tag = os.getenv("COLABDECK_CLOUDFLARED_TAG", "latest").strip() or "latest"
+        cf_api = (
+            f"https://api.github.com/repos/cloudflare/cloudflared/releases/tags/{{cf_tag}}"
+            if cf_tag != "latest"
+            else "https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
+        )
+        cf_req = urllib.request.Request(cf_api, headers={{"User-Agent": "ColabDeck-Launcher/3.2"}})
+        with urllib.request.urlopen(cf_req, timeout=30) as stream:
+            release = json.load(stream)
+        asset = next(a for a in release["assets"] if a["name"] == "cloudflared-linux-amd64")
+        expected_cf = (os.getenv("COLABDECK_CLOUDFLARED_SHA256", "").strip().lower())
+        def verified(path):
+            if not path.is_file():
+                return False
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            if expected_cf:
+                return actual == expected_cf
+            return "sha256:" + actual == (asset.get("digest") or "")
+        if not verified(cf_bin):
+            part = cf_bin.with_suffix(".part")
+            urllib.request.urlretrieve(asset["browser_download_url"], str(part))
+            if not verified(part):
+                part.unlink(missing_ok=True)
+                raise RuntimeError("cloudflared SHA256 mismatch or missing digest")
+            part.chmod(0o755)
+            part.replace(cf_bin)
+        cf_cmd = str(cf_bin)
 
-tunnel_log_path = WORK_DIR / "cloudflared.log"
-tunnel_log = open(tunnel_log_path, "w", encoding="utf-8", errors="replace")
-tunnel_proc = subprocess.Popen(
-    [cf_cmd, "tunnel", "--url", f"http://127.0.0.1:{{port}}", "--no-autoupdate"],
-    stdout=tunnel_log,
-    stderr=subprocess.STDOUT,
-)
+    _cached_cf = cf_cmd
+    return cf_cmd
 
-TUNNEL_URL = None
-url_re = re.compile(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com")
-for _ in range(60):
-    if tunnel_proc.poll() is not None:
-        break
-    time.sleep(1)
-    if tunnel_log_path.exists():
-        content = tunnel_log_path.read_text(encoding="utf-8", errors="ignore")
-        m = url_re.search(content)
-        if m:
-            TUNNEL_URL = m.group(0)
-            break
 
-if not TUNNEL_URL:
-    agent_proc.terminate()
-    tunnel_proc.terminate()
-    tunnel_log.close()
-    agent_log.close()
-    raise RuntimeError("Could not obtain Cloudflare tunnel URL. Check " + str(tunnel_log_path))
+# 7. A changed endpoint gets a fresh short-lived pairing card.
+def pairing_card(TUNNEL_URL):
+    pair_request = urllib.request.Request(f"http://127.0.0.1:{{port}}/api/pair/issue", method="POST",
+        headers={{"Authorization": f"Bearer {{TOKEN}}"}})
+    with urllib.request.urlopen(pair_request, timeout=5) as reply:
+        pair_code = json.load(reply)["code"]
+    params = urllib.parse.urlencode({{"url": TUNNEL_URL, "code": pair_code}})
+    DEEP_LINK = f"colabdeck://connect?{{params}}"
 
-# Wait until cloudflared registers a connection and the public URL resolves/responds
-tunnel_ready = False
-tunnel_registered = False
-print("⏳ Waiting for Cloudflare tunnel DNS & connection...", flush=True)
-for _ in range(45):
-    if tunnel_proc.poll() is not None:
-        agent_proc.terminate()
-        tunnel_log.close()
-        agent_log.close()
-        raise RuntimeError("Cloudflare tunnel exited early with code " + str(tunnel_proc.returncode))
-    if not tunnel_registered and tunnel_log_path.exists():
-        log_txt = tunnel_log_path.read_text(encoding="utf-8", errors="ignore")
-        if "Registered tunnel connection" in log_txt:
-            tunnel_registered = True
-    try:
-        req = urllib.request.Request(TUNNEL_URL + "/", headers={{"User-Agent": "ColabDeck-Probe/1.0"}})
-        with urllib.request.urlopen(req, timeout=4) as probe_res:
-            if 200 <= probe_res.status < 500:
-                tunnel_ready = True
-                break
-    except Exception:
-        pass
-    time.sleep(1)
+    import qrcode
+    qr = qrcode.QRCode(border=2, box_size=6)
+    qr.add_data(DEEP_LINK)
+    qr.make(fit=True)
+    qr_img = qr.make_image(fill_color="#0f172a", back_color="#ffffff")
+    buf = io.BytesIO()
+    qr_img.save(buf, format="PNG")
+    qr_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-if not tunnel_ready:
-    print("⚠️ النفق لم يستجب للفحص الذاتي بعد؛ قد يحتاج 15–30 ثانية لانتشار DNS على شبكتك.", flush=True)
+    card_html = f"""
+    <div dir="rtl" data-colabdeck-pairing="{{html.escape(DEEP_LINK)}}" style="
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+        color: #f8fafc; padding: 24px; border-radius: 18px; max-width: 560px;
+        box-shadow: 0 12px 32px rgba(0,0,0,0.35); border: 1px solid #334155;">
+      <h2 style="margin: 0 0 8px 0; color: #38bdf8;">🚀 ColabDeck v3.2 جاهز للاتصال!</h2>
+      <p style="margin: 0 0 16px 0; color: #cbd5e1; font-size: 14px;">
+        اضغط الزر بالأسفل لربط الجلسة تلقائياً بتطبيق الآيفون، أو امسح رمز QR من داخل التطبيق.
+      </p>
+      <a href="{{html.escape(DEEP_LINK)}}" style="
+          display: inline-block; background: #0ea5e9; color: #ffffff;
+          text-decoration: none; font-weight: 700; padding: 12px 24px;
+          border-radius: 12px; margin-bottom: 18px;">
+        📲 ربط تلقائي بتطبيق ColabDeck
+      </a>
+      <div style="background: #ffffff; display: inline-block; padding: 10px; border-radius: 12px; margin: 0 16px 18px 0; vertical-align: middle;">
+        <img src="data:image/png;base64,{{qr_b64}}" alt="ColabDeck QR" width="160" height="160" style="display:block;" />
+      </div>
+      <div dir="ltr" style="background: #0b1120; padding: 12px; border-radius: 10px; font-family: monospace; font-size: 12px; word-break: break-all;">
+        <div style="color: #94a3b8;">Tunnel URL:</div>
+        <div style="color: #38bdf8; margin-bottom: 8px;">{{html.escape(TUNNEL_URL)}}</div>
+        <div dir="rtl">رمز الربط صالح مرة واحدة لمدة ٥ دقائق. للتوصيل اليدوي انسخ رابط الربط.</div>
+        <details><summary>رابط الربط المؤقت</summary>{{html.escape(DEEP_LINK)}}</details>
+      </div>
+    </div>
+    """
+    return HTML(card_html)
 
-# 7. Build deep link & QR code pairing card
-params = urllib.parse.urlencode({{"url": TUNNEL_URL, "token": TOKEN}})
-DEEP_LINK = f"colabdeck://connect?{{params}}"
 
-import qrcode
-qr = qrcode.QRCode(border=2, box_size=6)
-qr.add_data(DEEP_LINK)
-qr.make(fit=True)
-qr_img = qr.make_image(fill_color="#0f172a", back_color="#ffffff")
-buf = io.BytesIO()
-qr_img.save(buf, format="PNG")
-qr_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-
-card_html = f"""
-<div dir="rtl" data-colabdeck-pairing="{{html.escape(DEEP_LINK)}}" style="
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
-    color: #f8fafc; padding: 24px; border-radius: 18px; max-width: 560px;
-    box-shadow: 0 12px 32px rgba(0,0,0,0.35); border: 1px solid #334155;">
-  <h2 style="margin: 0 0 8px 0; color: #38bdf8;">🚀 ColabDeck v3.2 جاهز للاتصال!</h2>
-  <p style="margin: 0 0 16px 0; color: #cbd5e1; font-size: 14px;">
-    اضغط الزر بالأسفل لربط الجلسة تلقائياً بتطبيق الآيفون، أو امسح رمز QR من داخل التطبيق.
-  </p>
-  <a href="{{html.escape(DEEP_LINK)}}" style="
-      display: inline-block; background: #0ea5e9; color: #ffffff;
-      text-decoration: none; font-weight: 700; padding: 12px 24px;
-      border-radius: 12px; margin-bottom: 18px;">
-    📲 ربط تلقائي بتطبيق ColabDeck
-  </a>
-  <div style="background: #ffffff; display: inline-block; padding: 10px; border-radius: 12px; margin: 0 16px 18px 0; vertical-align: middle;">
-    <img src="data:image/png;base64,{{qr_b64}}" alt="ColabDeck QR" width="160" height="160" style="display:block;" />
-  </div>
-  <div dir="ltr" style="background: #0b1120; padding: 12px; border-radius: 10px; font-family: monospace; font-size: 12px; word-break: break-all;">
-    <div style="color: #94a3b8;">Tunnel URL:</div>
-    <div style="color: #38bdf8; margin-bottom: 8px;">{{html.escape(TUNNEL_URL)}}</div>
-    <details><summary>إظهار الرمز الخاص — لا تشارك المخرجات</summary>
-    <div style="color: #a7f3d0;">{{html.escape(TOKEN)}}</div></details>
-  </div>
-</div>
-"""
-display(HTML(card_html))
-print("ℹ️ اترك هذه الخلية تعمل طوال مدة الجلسة. لإيقاف الخادم اضغط زر Stop.")
-
-# 8. Live status heartbeat monitoring BOTH agent and tunnel
-started = time.time()
+# 8. A failed tunnel never terminates the agent. Stop the cell to end the session.
+tunnel_manager = tunnel_tools["TunnelManager"](profiles, port, TOKEN, WORK_DIR, cloudflare_binary)
+card_handle = None
+next_status = time.monotonic() + 60
+print("جاري التحقق من اتصال الخادم. اترك الخلية تعمل.",flush=True)
 try:
-    while True:
-        time.sleep(30)
-        elapsed_min = int((time.time() - started) // 60)
-        if agent_proc.poll() is not None:
-            print("⚠️ Agent exited with code", agent_proc.returncode, flush=True)
-            break
-        if tunnel_proc.poll() is not None:
-            print("⚠️ Cloudflare tunnel exited with code", tunnel_proc.returncode, "— re-run cell to reconnect.", flush=True)
-            break
-        tunnel_ok = False
-        try:
-            probe_req = urllib.request.Request(TUNNEL_URL + "/", headers={{"User-Agent": "ColabDeck-Probe/1.0"}})
-            with urllib.request.urlopen(probe_req, timeout=5) as probe_res:
-                tunnel_ok = 200 <= probe_res.status < 500
-        except Exception:
-            tunnel_ok = False
-        if tunnel_ok:
-            print(f"🟢 ColabDeck v3.2 active • {{elapsed_min}} min elapsed • {{TUNNEL_URL}}", flush=True)
-        else:
-            print(f"⚠️ Agent running but tunnel unreachable • {{elapsed_min}} min elapsed • {{TUNNEL_URL}}", flush=True)
+    while agent_proc.poll() is None:
+        if not tunnel_tools["probe"](f"http://127.0.0.1:{{port}}", TOKEN, local=True):
+            print("خادم المهام لم يستجب محليًا. إعادة المحاولة دون تغيير النفق.",flush=True)
+            time.sleep(10)
+            continue
+        changed = tunnel_manager.tick()
+        if changed:
+            print("Connected:",profiles[tunnel_manager.index]["provider"],changed,flush=True)
+            try:
+                card = pairing_card(changed)
+                if card_handle is None:
+                    card_handle = display(card, display_id=True)
+                else:
+                    card_handle.update(card)
+            except (OSError,ValueError,KeyError):
+                tunnel_manager.active = None
+                print("تعذر إصدار رمز الربط. ستتم إعادة المحاولة.",flush=True)
+        elif tunnel_manager.active and time.monotonic() >= next_status:
+            print("🟢 ColabDeck •", profiles[tunnel_manager.index]["provider"], "•", tunnel_manager.active, flush=True)
+            next_status = time.monotonic() + 60
+        time.sleep(15 if tunnel_manager.active else 2)
+    print("Agent exited", agent_proc.returncode, flush=True)
 except KeyboardInterrupt:
-    print("🛑 Stopping ColabDeck services...")
+    print("Stopping ColabDeck services...")
 finally:
-    for p in (agent_proc, tunnel_proc):
-        if p.poll() is None:
-            p.terminate()
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=3)
-    for f in (agent_log, tunnel_log, ollama_log):
+    tunnel_manager.close()
+    if agent_proc.poll() is None:
+        agent_proc.terminate()
+        try:
+            agent_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            agent_proc.kill()
+            agent_proc.wait(timeout=3)
+    for f in (agent_log, ollama_log):
         if f is not None:
-            try:
-                f.close()
-            except Exception:
-                pass
+            f.close()
+
 '''
 
 

@@ -1,5 +1,8 @@
 name: ColabDeck
 packages:
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm.git
+    revision: 8840e3596739adfe9599c0e7fff89f4fa88bedcf
   GoogleSignIn:
     url: https://github.com/google/GoogleSignIn-iOS
     from: 9.0.0
@@ -25,6 +28,7 @@ targets:
     platform: iOS
     deploymentTarget: "17.0"
     dependencies:
+      - package: SwiftTerm
       - package: GoogleSignIn
         product: GoogleSignIn
     sources:

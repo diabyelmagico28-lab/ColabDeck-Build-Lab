@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 enum ColabAPIError: LocalizedError {
     case invalidURL
@@ -152,6 +153,84 @@ final class ColabAPIClient {
             let text = detail ?? String(data: data, encoding: .utf8) ?? "خطأ غير معروف"
             throw ColabAPIError.serverError(http.statusCode, text)
         }
+    }
+
+    func setPushDevice(_ device: String, enabled: Bool) async throws {
+        guard URL(string: baseURLString)?.scheme == "https" else { throw URLError(.secureConnectionFailed) }
+        let body = try JSONSerialization.data(withJSONObject: ["device":device, "enabled":enabled])
+        let req = try makeRequest(path: "/api/push/device", method: "POST", body: body, timeoutInterval: 10)
+        let (data,response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+    }
+
+    func exchangePairing(_ code: String) async throws -> String {
+        guard let url = URL(string: baseURLString), url.scheme == "https", url.host != nil,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              code.range(of: #"^[a-zA-Z0-9_-]{43}$"#, options: .regularExpression) != nil else {
+            throw ColabAPIError.invalidURL
+        }
+        var request = try makeRequest(path: "/api/pair/exchange", method: "POST", timeoutInterval: 15)
+        request.setValue("Pair " + code, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        try validateHTTPResponse(response, data: data)
+        struct Result: Decodable { let token: String }
+        let value = try JSONDecoder().decode(Result.self, from: data).token
+        guard !value.isEmpty else { throw ColabAPIError.emptyResponse }
+        return value
+    }
+
+    struct TunnelBinding: Codable {
+        let workspace: String
+        let origins: [String]
+    }
+
+    static func validTunnelOrigin(_ origin: String) -> Bool {
+        guard origin.range(of: #"^https://[a-z0-9.-]+(?::[0-9]{1,5})?$"#, options: .regularExpression) != nil,
+              let url = URL(string: origin), let host = url.host, !host.isEmpty else { return false }
+        return (1...65535).contains(url.port ?? 443)
+    }
+
+    private var routeKey: String {
+        let digest = SHA256.hash(data: Data((baseURLString + "|" + token).utf8))
+        return "deck.routes." + Data(digest).base64EncodedString()
+    }
+
+    var tunnelBinding: TunnelBinding? {
+        guard let data = UserDefaults.standard.data(forKey: routeKey) else { return nil }
+        return try? JSONDecoder().decode(TunnelBinding.self, from: data)
+    }
+
+    func forgetRoutes() { UserDefaults.standard.removeObject(forKey: routeKey) }
+
+    func rememberRoutes(_ health: HealthResponse) {
+        guard let id = health.workspaceID, let configured = health.tunnelOrigins,
+              baseURLString.hasPrefix("https://") else { return }
+        let origins = Array(configured.filter(Self.validTunnelOrigin).prefix(6))
+        let binding = TunnelBinding(workspace: id, origins: origins)
+        if let data = try? JSONEncoder().encode(binding) {
+            UserDefaults.standard.set(data, forKey: routeKey)
+        }
+    }
+
+    static func tunnelProof(nonce: String, token: String) -> String {
+        let key = SymmetricKey(data: Data(token.utf8))
+        let signature = HMAC<SHA256>.authenticationCode(for: Data(("colabdeck-route-v1:" + nonce).utf8), using: key)
+        return signature.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func verifyTunnel() async throws {
+        guard Self.validTunnelOrigin(baseURLString) else { throw ColabAPIError.invalidURL }
+        let nonce = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        var req = try makeRequest(path: "/api/tunnel/probe", timeoutInterval: 5,
+                                  queryItems: [URLQueryItem(name: "nonce", value: nonce)])
+        req.setValue(nil, forHTTPHeaderField: "Authorization")
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.httpShouldHandleCookies = false
+        let (data,response) = try await session.data(for: req)
+        struct Probe: Decodable { let proof: String }
+        guard (response as? HTTPURLResponse)?.statusCode == 200, data.count < 512,
+              try JSONDecoder().decode(Probe.self, from: data).proof == Self.tunnelProof(nonce: nonce, token: token)
+        else { throw ColabAPIError.unauthorized }
     }
 
     func fetchHealth() async throws -> HealthResponse {
@@ -656,7 +735,10 @@ final class ColabAPIClient {
         return try JSONDecoder().decode(AgentRunsListResponse.self, from: data).runs
     }
 
+    @MainActor
     func startAgentRun(
+        requestScope: String,
+        planOnly: Bool = false,
         goal: String,
         model: String,
         mode: AgentModeType,
@@ -676,7 +758,8 @@ final class ColabAPIClient {
         tokenBudget: Int = 128000,
         fallbackModel: String? = nil,
         executionMode: AgentExecutionMode = .custom,
-        timeBudgetSeconds: Int = 1800
+        timeBudgetSeconds: Int = 1800,
+        onReceipt: ((AgentRunResponse) -> Void)? = nil
     ) async throws -> AgentRunResponse {
         struct Payload: Encodable {
             let goal: String
@@ -731,10 +814,26 @@ final class ColabAPIClient {
             throw URLError(.secureConnectionFailed)
         }
         let path = development ? "/api/agent/develop" : (mobile ? "/api/agent/mobile-run" : "/api/agent/run")
-        let req = try makeRequest(path: path, method: "POST", body: body)
+        // Keep only an opaque retry ID and a digest, never the prompt or credentials.
+        guard var fields = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            throw URLError(.cannotParseResponse)
+        }
+        fields.removeValue(forKey: "github_token")
+        if planOnly { fields["access_mode"] = "plan" }
+        let canonical = try JSONSerialization.data(withJSONObject: [requestScope, path, fields], options: [.sortedKeys])
+        let key = "deck.pendingStart." + Data(SHA256.hash(data: canonical)).base64EncodedString()
+        let defaults = UserDefaults.standard
+        let requestID = defaults.string(forKey: key) ?? UUID().uuidString
+        defaults.set(requestID, forKey: key)
+        fields["request_id"] = requestID
+        if let cleanGH, !cleanGH.isEmpty { fields["github_token"] = cleanGH }
+        let req = try makeRequest(path: path, method: "POST", body: JSONSerialization.data(withJSONObject: fields))
         let (data, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: data)
-        return try JSONDecoder().decode(AgentRunResponse.self, from: data)
+        let run = try JSONDecoder().decode(AgentRunResponse.self, from: data)
+        onReceipt?(run)
+        if defaults.string(forKey: key) == requestID { defaults.removeObject(forKey: key) }
+        return run
     }
 
     var permitsDevelopmentToken: Bool {
@@ -755,7 +854,11 @@ final class ColabAPIClient {
         struct Cursor: Decodable { let after_step: String? }
         let safeID = encodePathSegment(runID)
         let cursor = previous?.runID == runID ? previous?.steps.last?.id : nil
-        let query = cursor.map { [URLQueryItem(name: "after_step", value: $0)] }
+        var query = cursor.map { [URLQueryItem(name: "after_step", value: $0)] } ?? []
+        let eventKey = "deck.event." + runID
+        if let event = previous?.eventCursor ?? UserDefaults.standard.string(forKey: eventKey) {
+            query.append(URLQueryItem(name: "after_event", value: event))
+        }
         let req = try makeRequest(path: "/api/agent/runs/\(safeID)", timeoutInterval: 20, queryItems: query)
         let (data, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: data)
@@ -770,6 +873,10 @@ final class ColabAPIClient {
             }
             next.steps = next.steps.isEmpty ? previous.steps : previous.steps + next.steps
         }
+        if let value = next.eventCursor, let workspace = next.workspaceID,
+           previous?.workspaceID == nil || previous?.workspaceID == workspace {
+            UserDefaults.standard.set(value, forKey: eventKey)
+        }
         return next
     }
 
@@ -782,14 +889,24 @@ final class ColabAPIClient {
     }
 
     func approveAgentAction(runID: String, approved: Bool, note: String = "", actionID: String? = nil, usageTokens: Int? = nil) async throws {
+        struct PermissionReply: Encodable {
+            let jsonrpc = "2.0"
+            let id: String
+            let result: [String: [String: String]]
+        }
         struct Payload: Encodable {
             let approved: Bool
             let note: String
             let action_id: String?
             let usage_tokens: Int?
+            let acp_response: PermissionReply?
         }
         let safeID = encodePathSegment(runID)
-        let body = try JSONEncoder().encode(Payload(approved: approved, note: note, action_id: actionID, usage_tokens: usageTokens))
+        let reply = actionID.map { PermissionReply(id: $0, result: [
+            "outcome": ["outcome": "selected", "optionId": approved ? "allow" : "reject"]
+        ]) }
+        let body = try JSONEncoder().encode(Payload(approved: approved, note: note, action_id: actionID,
+                                                    usage_tokens: usageTokens, acp_response: reply))
         let req = try makeRequest(path: "/api/agent/runs/\(safeID)/approve", method: "POST", body: body)
         let (data, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: data)
@@ -1640,6 +1757,23 @@ extension ColabAPIClient {
         let (data, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: data)
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    func terminalPage(_ run: AgentRunResponse, after cursor: String?) async throws -> DeckTerminalPage {
+        let query = cursor.map { [URLQueryItem(name: "after", value: $0)] }
+        let page: DeckTerminalPage = try await reviewRequest(run.runID, "terminal", query: query)
+        guard page.runID == run.runID, page.workspaceID == run.workspaceID else { throw URLError(.cannotParseResponse) }
+        return page
+    }
+
+    func agentActivity(_ run: AgentRunResponse, after cursor: String? = nil) async throws -> ACPActivity {
+        let query = cursor.map { [URLQueryItem(name: "after_event", value: $0)] }
+        let feed: ACPActivity = try await reviewRequest(run.runID, "acp", query: query)
+        guard feed.workspaceID == run.workspaceID,
+              feed.messages.allSatisfy({ $0.params.sessionId == run.runID }) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return feed
     }
 
     func developmentFileReview(_ id: String) async throws -> DevelopmentFileReview {

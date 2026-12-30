@@ -128,6 +128,7 @@ struct HealthResponse: Codable {
     let catalogVersion: String?
     let status: String
     let workspaceID: String?
+    var tunnelOrigins: [String]? = nil
     let activeAgentRuns: Int?
     let backend: String
     let uptimeSeconds: Double
@@ -143,6 +144,7 @@ struct HealthResponse: Codable {
     enum CodingKeys: String, CodingKey {
         case status
         case workspaceID = "workspace_id"
+        case tunnelOrigins = "tunnel_origins"
         case activeAgentRuns = "active_agent_runs"
         case backend
         case storageWarning = "storage_warning"

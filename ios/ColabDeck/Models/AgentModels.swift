@@ -408,7 +408,56 @@ struct AgentRunHandoff: Codable {
     let host: String
 }
 
+struct ACPActivity: Decodable {
+    struct Message: Decodable {
+        struct Params: Decodable {
+            struct Update: Decodable {
+                struct Content: Decodable { let text: String }
+                let sessionUpdate: String?
+                let toolCallId: String?
+                let title: String?
+                let status: String?
+                let content: Content?
+            }
+            let sessionId: String
+            let update: Update?
+            let toolCall: Update?
+        }
+        let method: String
+        let params: Params
+    }
+    let workspaceID: String?
+    let cursor: String?
+    let replay: Bool
+    let messages: [Message]
+
+    func merged(with previous: ACPActivity?, pendingID: String?) -> ACPActivity {
+        guard !replay, let previous, previous.workspaceID == workspaceID else { return self }
+        var seen = Set<String>()
+        let combined = (previous.messages + messages).filter { message in
+            let params = message.params
+            if let call = params.toolCall {
+                guard let id = call.toolCallId, id == pendingID else { return false }
+                return seen.insert("approval." + id).inserted
+            }
+            if let id = params.update?.toolCallId { return seen.insert("step." + id).inserted }
+            return params.update?.content != nil && seen.insert("final").inserted
+        }
+        return ACPActivity(workspaceID: workspaceID, cursor: cursor, replay: false, messages: combined)
+    }
+}
+
+struct AgentRunEvent: Codable, Identifiable {
+    let cursor: String
+    let kind: String
+    let status: String
+    let count: Int
+    var id: String { cursor }
+}
+
 struct AgentRunResponse: Identifiable, Codable {
+    var eventCursor: String? = nil
+    var events: [AgentRunEvent]? = nil
     let progress: AgentRunProgress?
     let contextUsage: AgentContextUsage?
     let runID: String
@@ -517,6 +566,8 @@ struct AgentRunResponse: Identifiable, Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        eventCursor = try c.decodeIfPresent(String.self, forKey: .eventCursor)
+        events = try c.decodeIfPresent([AgentRunEvent].self, forKey: .events)
         runID = try c.decode(String.self, forKey: .runID)
         status = try c.decode(String.self, forKey: .status)
         mode = try c.decode(String.self, forKey: .mode)
@@ -545,6 +596,8 @@ struct AgentRunResponse: Identifiable, Codable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case eventCursor = "event_cursor"
+        case events
         case runID = "run_id"
         case status
         case mode

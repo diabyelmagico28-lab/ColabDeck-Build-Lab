@@ -410,6 +410,12 @@ enum ChatSupervisorRouter {
         normalize(message).range(of: #"قبل (?:ما\s*|م)?(?:تبدا|تنفذ|تشتغل|التنفيذ|البدء)[^.!؟،]{0,60}(?<!\w)(?:جاوب|رد|قولي|قول لي|وضح|اشرح|سؤال)"#, options: .regularExpression) != nil
     }
 
+    static func stopsBuildTracking(_ message: String) -> Bool {
+        let text = normalize(message).trimmingCharacters(in: CharacterSet(charactersIn: " .!؟"))
+        return text.range(of: #"^(?:لو سمحت )?(?:وقف|اوقف|بطل) متابعه (?:البناء|البيلد|(?:ال)?build)$"#,
+                          options: .regularExpression) != nil
+    }
+
     static func requestsResume(_ message: String) -> Bool {
         let text = normalize(message).trimmingCharacters(in: CharacterSet(charactersIn: " .!؟"))
         return ["كمل", "استكمل", "كمل المهمه", "تابع التنفيذ", "resume task"].contains(text)

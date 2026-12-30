@@ -1,5 +1,21 @@
 import Foundation
 import UserNotifications
+import UIKit
+
+final class DeckPushDelegate: NSObject, UIApplicationDelegate {
+    @MainActor static var device: String?
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken data: Data) {
+        Self.device = data.map { String(format: "%02x", $0) }.joined()
+        NotificationCenter.default.post(name: .deckPushChanged, object: nil)
+    }
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        NotificationCenter.default.post(name: .deckPushChanged, object: nil)
+    }
+}
+
+extension Notification.Name {
+    static let deckPushChanged = Notification.Name("deck.push.changed")
+}
 
 @MainActor
 final class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
@@ -50,6 +66,21 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             trigger: trigger
         )
         UNUserNotificationCenter.current().add(request)
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        defer { completionHandler() }
+        let info = response.notification.request.content.userInfo
+        guard let id = info["run"] as? String, let workspace = info["workspace"] as? String,
+              id.range(of: #"^agent_[0-9a-f]{10}$"#, options: .regularExpression) != nil,
+              workspace.range(of: #"^[0-9a-f]{32}$"#, options: .regularExpression) != nil,
+              let data = try? JSONEncoder().encode(AgentRunHandoff(runID: id, workspaceID: workspace, host: "")),
+              let value = String(data: data, encoding: .utf8) else { return }
+        UserDefaults.standard.set(value, forKey: AgentRunHandoff.storageKey)
+        UserDefaults.standard.set(true, forKey: "deck.openPush")
     }
 
     nonisolated func userNotificationCenter(

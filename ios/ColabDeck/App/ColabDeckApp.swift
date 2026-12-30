@@ -4,6 +4,7 @@ import SwiftUI
 
 @main
 struct ColabDeckApp: App {
+    @UIApplicationDelegateAdaptor(DeckPushDelegate.self) private var pushDelegate
     @StateObject private var sessionManager = SessionManager()
     private let modelContainer: ModelContainer
     @State private var temporaryStore: Bool

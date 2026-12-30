@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 enum ConnectionState: Equatable {
     case disconnected
@@ -120,11 +121,55 @@ final class SessionManager: ObservableObject {
             }
         }
     }
+    @Published var remotePush = UserDefaults.standard.bool(forKey: "deck.remotePush") {
+        didSet {
+            UserDefaults.standard.set(remotePush, forKey: "deck.remotePush")
+            Task { await configurePush() }
+        }
+    }
+    @Published private(set) var pushStatus = ""
+    private var pushHosts = Set<String>()
+
+    func hasPush(_ api: ColabAPIClient) -> Bool {
+        remotePush && notificationsEnabled && pushHosts.contains(api.baseURLString)
+    }
+
+    func configurePush() async {
+        if remotePush && notificationsEnabled {
+            await notifications.requestIfNotDetermined()
+            guard notifications.isAuthorized else { pushStatus = "اسمح بالإشعارات من إعدادات الجهاز."; return }
+            UIApplication.shared.registerForRemoteNotifications()
+        } else {
+            await syncPush()
+        }
+    }
+
+    func syncPush() async {
+        let enabled = remotePush && notificationsEnabled
+        guard let device = DeckPushDelegate.device else {
+            if enabled { pushStatus = "تعذر تسجيل الجهاز. تحقق من توقيع التطبيق وإعدادات APNs." }
+            return
+        }
+        for source in historySources {
+            do {
+                try await source.client.setPushDevice(device, enabled: enabled)
+                if enabled { pushHosts.insert(source.client.baseURLString) }
+                else { pushHosts.remove(source.client.baseURLString) }
+                pushStatus = enabled ? "تم تسجيل الجهاز لدى " + source.name : ""
+            } catch {
+                pushHosts.remove(source.client.baseURLString)
+                pushStatus = "تعذر تحديث الإشعارات على " + source.name
+            }
+        }
+    }
+
     @Published var notificationsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notifications)
             if notificationsEnabled {
-                Task { await notifications.requestAuthorization() }
+                Task { await notifications.requestAuthorization(); if remotePush { await configurePush() } }
+            } else if remotePush {
+                remotePush = false
             }
         }
     }
@@ -227,6 +272,7 @@ final class SessionManager: ObservableObject {
         Task {
             if self.notificationsEnabled {
                 await notifications.requestIfNotDetermined()
+                if remotePush { await configurePush() }
             } else {
                 await notifications.refreshStatus()
             }
@@ -680,6 +726,7 @@ final class SessionManager: ObservableObject {
                     merged.append(tag)
                 }
             }
+            api.rememberRoutes(h)
             nodeStates[id] = GPUNodeRuntimeState(
                 id: id,
                 status: .connected,
@@ -689,7 +736,24 @@ final class SessionManager: ObservableObject {
                 latencyMS: latency,
                 lastCheckedAt: Date()
             )
+            if remotePush && notificationsEnabled && !hasPush(api) { Task { await syncPush() } }
         } catch {
+            guard nodeAttempt[id] == attempt, !Task.isCancelled else { return }
+            if let (origin, h) = await alternative(for: api, includingCurrent: false),
+               nodeAttempt[id] == attempt, !Task.isCancelled, autoTunnelRecovery,
+               let idx = poolNodes.firstIndex(where: { $0.id == id && $0.isEnabled }),
+               nodeClient(for: poolNodes[idx]) === api {
+                poolNodes[idx].baseURL = origin
+                nodeClient(for: poolNodes[idx])?.rememberRoutes(h)
+                var restored = connectingState
+                restored.health = h
+                restored.status = .connected
+                restored.lastCheckedAt = Date()
+                nodeStates[id] = restored
+                routeChange = UUID()
+                statusBanner = "استُعيد اتصال " + node.name
+                return
+            }
             guard nodeAttempt[id] == attempt, !Task.isCancelled else { return }
             var st = nodeStates[id] ?? GPUNodeRuntimeState(id: id)
             st.status = .error(error.localizedDescription)
@@ -716,7 +780,41 @@ final class SessionManager: ObservableObject {
         statusBanner = "تم فحص \(connectedNodeCount) خادم متصل."
     }
 
+    private var pairingAttempts: [String: UUID] = [:]
+    private var pendingCodes = Set<String>()
+
+    private func redeem(_ url: URL, slot: String, deliver: @escaping (URL) -> Void) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = parts.queryItems, items.contains(where: { $0.name == "code" }) else {
+            pairingAttempts.removeValue(forKey: slot)
+            return false
+        }
+        guard url.host == "connect", items.count == 2,
+              let address = items.first(where: { $0.name == "url" })?.value,
+              let code = items.first(where: { $0.name == "code" })?.value,
+              pendingCodes.insert(code).inserted else { return true }
+        let attempt = UUID()
+        pairingAttempts[slot] = attempt
+        Task { @MainActor in
+            defer { pendingCodes.remove(code) }
+            do {
+                let api = ColabAPIClient(baseURL: address, token: "")
+                defer { api.invalidate() }
+                let secret = try await api.exchangePairing(code)
+                guard pairingAttempts[slot] == attempt else { return }
+                var local = parts
+                local.queryItems = [URLQueryItem(name: "url", value: address), URLQueryItem(name: "token", value: secret)]
+                if let resolved = local.url { deliver(resolved) }
+            } catch {
+                if pairingAttempts[slot] == attempt { statusBanner = "تعذر الربط. تحقق من الاتصال أو اطلب رمزًا جديدًا." }
+            }
+        }
+        return true
+    }
+
     func handleNodePairingDeepLink(_ url: URL, forNodeID: UUID?, slotTitle: String) {
+        guard url.scheme?.lowercased() == "colabdeck" else { return }
+        if redeem(url, slot: forNodeID?.uuidString ?? slotTitle, deliver: { self.handleNodePairingDeepLink($0, forNodeID: forNodeID, slotTitle: slotTitle) }) { return }
         guard url.scheme?.lowercased() == "colabdeck",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
         let items = components.queryItems ?? []
@@ -939,6 +1037,35 @@ final class SessionManager: ObservableObject {
         return (chosen.client, chosen.name, chosen.id)
     }
 
+    func startScope(for api: ColabAPIClient) -> String {
+        for candidate in activeCandidateNodes() where candidate.client.baseURLString == api.baseURLString {
+            if candidate.isPrimary, let id = health?.workspaceID { return id }
+            if let node = candidate.id, let id = nodeStates[node]?.health?.workspaceID { return id }
+        }
+        return api.baseURLString
+    }
+
+    var historySources: [(name: String, client: ColabAPIClient, workspace: String?)] {
+        activeCandidateNodes().map { candidate in
+            let workspace = candidate.isPrimary ? health?.workspaceID :
+                candidate.id.flatMap { nodeStates[$0]?.health?.workspaceID }
+            return (candidate.name, candidate.client, workspace)
+        }
+    }
+
+    func ownerClient(_ workspace: String?, legacy: ColabAPIClient?) -> ColabAPIClient? {
+        guard let workspace else { return legacy }
+        return client(forWorkspaceID: workspace)
+    }
+
+    func workspaceNotice(_ workspace: String?) -> String {
+        if let workspace {
+            let names = historySources.filter { $0.workspace == workspace }.map { $0.name }
+            if names.count > 1 { return "أكثر من سيرفر لنفس مساحة العمل. افصل الاتصال المكرر: " + names.joined(separator: "، ") }
+        }
+        return "سيرفر هذه المهمة غير متصل. سيتم استرجاعها عند عودته."
+    }
+
     func client(forWorkspaceID workspaceID: String) -> ColabAPIClient? {
         let matches = activeCandidateNodes().filter { candidate in
             if candidate.isPrimary { return health?.workspaceID == workspaceID }
@@ -954,6 +1081,8 @@ final class SessionManager: ObservableObject {
     }
 
     func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "colabdeck" else { return }
+        if redeem(url, slot: "primary", deliver: { self.handleDeepLink($0) }) { return }
         guard url.scheme?.lowercased() == "colabdeck" else { return }
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
         let items = components.queryItems ?? []
@@ -983,6 +1112,57 @@ final class SessionManager: ObservableObject {
     }
 
     private var connectionAttempt = UUID()
+    @Published var autoTunnelRecovery = UserDefaults.standard.object(forKey: "deck.autoTunnel") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoTunnelRecovery, forKey: "deck.autoTunnel") }
+    }
+    @Published private(set) var tunnelNotice = ""
+    @Published private(set) var routeChange = UUID()
+
+    private func alternative(for api: ColabAPIClient, includingCurrent: Bool) async -> (String, HealthResponse)? {
+        guard autoTunnelRecovery, let binding = api.tunnelBinding else { return nil }
+        var origins = binding.origins.filter { $0 != api.baseURLString }
+        if includingCurrent { origins.append(api.baseURLString) }
+        for origin in origins {
+            guard !Task.isCancelled, autoTunnelRecovery else { return nil }
+            let candidate = ColabAPIClient(baseURL: origin, token: api.token)
+            defer { candidate.invalidate() }
+            do {
+                try await candidate.verifyTunnel()
+                try Task.checkCancellation()
+                let h = try await candidate.fetchHealth()
+                guard h.workspaceID == binding.workspace else { continue }
+                if includingCurrent { _ = try await candidate.fetchCatalog() }
+                return (origin,h)
+            } catch { continue }
+        }
+        return nil
+    }
+
+    private func recoverPrimary(_ api: ColabAPIClient) {
+        guard autoTunnelRecovery, cachedClient === api, let binding = api.tunnelBinding else { return }
+        let attempt = connectionAttempt
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            for delay in [0, 3, 6, 12, 24, 45] {
+                if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+                guard let self, !Task.isCancelled, self.autoTunnelRecovery,
+                      self.connectionAttempt == attempt, self.cachedClient === api else { return }
+                self.tunnelNotice = "جاري التحقق من مسارات الاتصال بنفس مساحة العمل…"
+                if let (origin,h) = await self.alternative(for: api, includingCurrent: true) {
+                    guard !Task.isCancelled, self.autoTunnelRecovery, self.connectionAttempt == attempt,
+                          self.cachedClient === api, h.workspaceID == binding.workspace else { return }
+                    self.baseURL = origin
+                    self.client?.rememberRoutes(h)
+                    self.health = h
+                    self.tunnelNotice = "استُعيد الاتصال بنفس مساحة العمل عبر " + origin
+                    self.routeChange = UUID()
+                    self.beginConnection()
+                    return
+                }
+            }
+            self?.tunnelNotice = "تعذر الوصول للعناوين المعروفة. لو اتغيّر رابط النفق امسح رمز الربط الجديد."
+        }
+    }
 
     private static func isTransientTunnelError(_ error: Error) -> Bool {
         if let urlError = error as? URLError {
@@ -1041,10 +1221,12 @@ final class SessionManager: ObservableObject {
                 let cat = try await api.fetchCatalog()
                 guard connectionAttempt == attempt else { return }
                 guard cachedClient === api else { connectionState = .disconnected; return }
+                api.rememberRoutes(h)
                 health = h
                 catalog = cat.models
                 activeModelID = h.activeLLM ?? catalog.first(where: { $0.category == .llm && $0.installed })?.id
                 connectionState = .connected
+                if remotePush && notificationsEnabled { Task { await syncPush() } }
                 statusBanner = installedLLMModels.isEmpty ? "تم الاتصال. اختر نموذج محادثة من المكتبة." : "الجلسة جاهزة للمحادثة."
                 await refreshSkills()
                 guard connectionAttempt == attempt, connectionState.isConnected else { return }
@@ -1067,12 +1249,14 @@ final class SessionManager: ObservableObject {
         let finalError = lastError ?? URLError(.cannotConnectToHost)
         connectionState = .error(finalError.localizedDescription)
         statusBanner = Self.pairingFailureSummary(finalError)
+        if cachedClient === api, !Task.isCancelled { recoverPrimary(api) }
     }
 
     func disconnect() {
         primaryTask?.cancel()
         primaryTask = nil
         connectionAttempt = UUID()
+        tunnelNotice = ""
         refreshTask?.cancel()
         refreshTask = nil
         connectionState = .disconnected
@@ -1087,6 +1271,7 @@ final class SessionManager: ObservableObject {
     }
 
     func clearCredentials(includeGitHub: Bool = false) {
+        client?.forgetRoutes()
         disconnect()
         baseURL = ""
         token = ""
@@ -1195,8 +1380,9 @@ final class SessionManager: ObservableObject {
         for attempt in 0..<2 {
             do {
                 let h = try await api.fetchHealth()
-                health = h
                 let cat = try await api.fetchCatalog()
+                guard !Task.isCancelled, cachedClient === api, connectionState.isConnected else { return }
+                health = h
                 catalog = cat.models
                 return
             } catch {
@@ -1207,9 +1393,11 @@ final class SessionManager: ObservableObject {
             }
         }
         let msg = "انقطع الاتصال بالجلسة: \(lastError?.localizedDescription ?? "خطأ غير معروف")"
+        guard !Task.isCancelled, cachedClient === api, connectionState.isConnected else { return }
         connectionState = .error(msg)
         refreshTask?.cancel()
         refreshTask = nil
+        recoverPrimary(api)
         if notificationsEnabled {
             notifications.notify(title: "⚠️ انقطع الاتصال بالجلسة", body: "اضغط للعودة وإعادة الربط بـ ColabDeck.")
         }
@@ -1266,6 +1454,7 @@ final class SessionManager: ObservableObject {
                     // Allow 2 transient misses (e.g. Wi-Fi <-> 4G/5G handoff) before disconnecting.
                     if consecutiveFailures >= 2 {
                         connectionState = .error("انقطع الاتصال بالجلسة")
+                        recoverPrimary(api)
                         if notificationsEnabled {
                             notifications.notify(
                                 title: "⚠️ انقطع الاتصال بجلسة GPU",

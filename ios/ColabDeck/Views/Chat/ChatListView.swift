@@ -18,6 +18,26 @@ struct ChatListView: View {
     @State private var showWorkspace = false
     @State private var showProjects = false
     @State private var archive = false
+    @AppStorage("deck.groupByProject") private var groupByProject = true
+
+    private struct ProjectSection: Identifiable {
+        let id: UUID?
+        let name: String
+        let items: [ChatConversation]
+    }
+
+    private var projectSections: [ProjectSection] {
+        let groups = Dictionary(grouping: filteredConversations, by: { $0.projectID })
+        let names = Dictionary(projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        return groups.map { key, items in
+            ProjectSection(id: key, name: key.flatMap { names[$0] } ?? "بدون مشروع", items: items)
+        }.sorted { first, second in
+            let a = first.items.first
+            let b = second.items.first
+            if (a?.pinned == true) != (b?.pinned == true) { return a?.pinned == true }
+            return (a?.updatedAt ?? .distantPast) > (b?.updatedAt ?? .distantPast)
+        }
+    }
     private var filteredConversations: [ChatConversation] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = conversations.filter { conv in
@@ -130,7 +150,7 @@ struct ChatListView: View {
         }
         .onAppear {
             let referenced = Set(
-                conversations.flatMap { ($0.messages ?? []).compactMap(\.localImageFileName) }
+                conversations.flatMap { $0.messages.compactMap(\.localImageFileName) }
             )
             ChatDetailView.cleanupOrphanedChatImages(referencedFileNames: referenced)
         }
@@ -273,8 +293,19 @@ struct ChatListView: View {
                         Text(archive ? "لا توجد محادثات مطابقة في الأرشيف." : searchText.isEmpty ? "هتلاقي محادثاتك هنا بعد أول رسالة." : "مفيش نتائج مطابقة.")
                             .font(.footnote).foregroundStyle(.secondary).padding(8)
                     }
-                    ForEach(filteredConversations) { conv in
-                        historyRow(conv)
+                    if groupByProject && projectFilter == nil {
+                        ForEach(projectSections) { section in
+                            HStack {
+                                Label(section.name, systemImage: section.id == nil ? "tray" : "folder")
+                                Spacer()
+                                Text(String(section.items.count)).monospacedDigit()
+                            }
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 8).padding(.top, 10)
+                            ForEach(section.items) { conv in historyRow(conv) }
+                        }
+                    } else {
+                        ForEach(filteredConversations) { conv in historyRow(conv) }
                     }
                 }
             }
@@ -290,6 +321,7 @@ struct ChatListView: View {
         HStack {
             Menu {
                 Button("كل المحادثات") { projectFilter = nil }
+                Toggle("تجميع حسب المشروع", isOn: $groupByProject)
                 ForEach(projects.filter { $0.archived != true }) { project in
                     Button(project.name) { projectFilter = project.id }
                 }
@@ -320,6 +352,7 @@ struct ChatListView: View {
                         Text(conv.messages.isEmpty && conv.title == "محادثة جديدة" ? (conv.draftText.map { String($0.prefix(60)) } ?? conv.title) : conv.title).lineLimit(1).font(.subheadline.weight(.medium))
                     }
                     HStack(spacing: 6) {
+                        SessionStatusBadge(id: conv.id)
                         if conv.draftText != nil || conv.draftPhoto != nil {
                             Text("مسودة").foregroundStyle(.orange)
                         }
@@ -395,6 +428,7 @@ struct ChatListView: View {
         if current.id == conv.id {
             createConversation()
         }
+        UserDefaults.standard.removeObject(forKey: "deck.runStatus." + conv.id.uuidString)
         let files = conv.messages.compactMap(\.localImageURL)
         for item in entries where item.scope == conv.id { modelContext.delete(item) }
         modelContext.delete(conv)
@@ -412,4 +446,22 @@ struct ChatListView: View {
         }
     }
 
+}
+
+private struct SessionStatusBadge: View {
+    @AppStorage private var status: String
+    init(id: UUID) {
+        _status = AppStorage(wrappedValue: "", "deck.runStatus." + id.uuidString)
+    }
+
+    var body: some View {
+        if let label = ["queued":"انتظار", "running":"تنفيذ", "awaiting_approval":"موافقة",
+                        "completed":"اكتملت", "failed":"فشلت", "paused":"متوقفة", "cancelled":"ملغاة"][status] {
+            Text(label).font(.caption2.weight(.medium))
+                .foregroundStyle(status == "awaiting_approval" ? Color.orange : Color.primary)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+                .accessibilityLabel("آخر حالة معروفة للمهمة " + label)
+        }
+    }
 }

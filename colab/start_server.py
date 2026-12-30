@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
+import json
+import tunnel_manager as tunnels
 import secrets
 import shutil
 import socket
@@ -22,7 +23,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--host", default="127.0.0.1", help="Bind host (use 0.0.0.0 for LAN/direct access)")
     p.add_argument("--port", type=int, default=8765, help="Agent HTTP port")
     p.add_argument("--backend", default="local", choices=["local", "cloud-gpu"], help="Backend label")
-    p.add_argument("--tunnel", default="cloudflared", choices=["cloudflared", "none"], help="Optional tunnel provider")
+    p.add_argument("--tunnel", default="cloudflared", choices=["cloudflared","zrok","frp","rathole","none"], help="Optional tunnel provider")
     p.add_argument("--ollama-url", default="http://127.0.0.1:11434", help="Ollama server URL")
     p.add_argument("--media-dir", default=str(Path.home() / ".colabdeck" / "media"), help="Directory for generated 2.5D media")
     p.add_argument("--token", default="", help="Optional fixed bearer token (auto-generated if omitted)")
@@ -72,13 +73,13 @@ def resolve_local_connect_host(bind_host: str) -> str:
     return bind_host
 
 
-def print_pairing(public_url: str, token: str) -> None:
-    params = urllib.parse.urlencode({"url": public_url, "token": token})
+def print_pairing(public_url: str, token: str, temporary=False) -> None:
+    params = urllib.parse.urlencode({"url": public_url, ("code" if temporary else "token"): token})
     deep_link = f"colabdeck://connect?{params}"
     print("\n" + "=" * 60)
     print("🚀 ColabDeck Agent v3.2 Ready!")
     print(f"URL:       {public_url}")
-    print(f"Token:     {token}")
+    if not temporary: print(f"Token:     {token}")
     print(f"Deep Link: {deep_link}")
     print("=" * 60 + "\n", flush=True)
     try:
@@ -104,6 +105,11 @@ def main() -> None:
     workspace_dir.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
+    profiles = tunnels.routes(args.tunnel, os.environ.get("COLABDECK_TUNNELS",""))
+    if args.tunnel == "cloudflared" and len(profiles)==1 and not shutil.which("cloudflared"):
+        print("cloudflared unavailable. Using direct connection only.")
+        profiles = []
+    env["COLABDECK_VERIFIED_ORIGINS"] = " ".join(r["url"] for r in profiles if "url" in r)
     env["COLABDECK_TOKEN"] = token
     env["COLABDECK_OLLAMA_URL"] = args.ollama_url
     env["COLABDECK_MEDIA_DIR"] = str(media_dir)
@@ -125,8 +131,7 @@ def main() -> None:
         env=env,
     )
 
-    tunnel_proc = None
-    log_f = None
+    manager = tunnels.TunnelManager(profiles,args.port,token,media_dir)
     try:
         local_host = resolve_local_connect_host(args.host)
         for _ in range(30):
@@ -149,64 +154,32 @@ def main() -> None:
 
         display_host = resolve_display_host(args.host)
         public_url = f"http://{display_host}:{args.port}"
-        if args.tunnel == "cloudflared":
-            cf_cmd = shutil.which("cloudflared")
-            if not cf_cmd:
-                print("⚠️ cloudflared not found in PATH; using direct URL instead.")
-            else:
-                log_path = media_dir / "cloudflared.log"
-                log_f = open(log_path, "w", encoding="utf-8")
-                tunnel_proc = subprocess.Popen(
-                    [cf_cmd, "tunnel", "--url", f"http://{local_host}:{args.port}", "--no-autoupdate"],
-                    stdout=log_f,
-                    stderr=subprocess.STDOUT,
-                )
-                url_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-                for _ in range(60):
-                    if tunnel_proc.poll() is not None:
-                        print("⚠️ cloudflared exited unexpectedly; falling back to direct URL.")
-                        break
-                    time.sleep(1)
-                    text = log_path.read_text(encoding="utf-8", errors="ignore")
-                    match = url_re.search(text)
-                    if match:
-                        public_url = match.group(0)
-                        break
-
-        if args.tunnel == "none" and args.host in ("127.0.0.1", "localhost"):
-            print("💡 Tip: run with --host 0.0.0.0 so your iPhone on the same Wi-Fi can connect.")
-
-        print_pairing(public_url, token)
-        tunnel_warned = False
-        while True:
-            if agent_proc.poll() is not None:
-                print(f"⚠️ ColabDeck Agent exited with code {agent_proc.returncode}.", file=sys.stderr)
-                break
-            if tunnel_proc is not None and not tunnel_warned and tunnel_proc.poll() is not None:
-                print(
-                    f"⚠️ cloudflared tunnel exited unexpectedly (code {tunnel_proc.returncode}). "
-                    f"Restart start_server.py to obtain a new public tunnel URL.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                tunnel_warned = True
-            time.sleep(2)
+        if not profiles:
+            print_pairing(public_url,token)
+        while agent_proc.poll() is None:
+            if profiles and tunnels.probe(f"http://{local_host}:{args.port}",token,local=True):
+                url=manager.tick()
+                if url:
+                    try:
+                        issue=urllib.request.Request(f"http://{local_host}:{args.port}/api/pair/issue",
+                            method="POST",headers={"Authorization":f"Bearer {token}"})
+                        with urllib.request.urlopen(issue,timeout=5) as response:
+                            print_pairing(url,json.load(response)["code"],temporary=True)
+                    except (ValueError,KeyError,OSError):
+                        manager.active=None
+                        print("Pairing unavailable, retrying.")
+            time.sleep(10 if manager.active else 2)
     except KeyboardInterrupt:
         print("\n🛑 Stopping ColabDeck Agent...")
     finally:
-        for proc in (tunnel_proc, agent_proc):
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3)
-        if log_f is not None:
+        manager.close()
+        if agent_proc.poll() is None:
+            agent_proc.terminate()
             try:
-                log_f.close()
-            except OSError as exc:
-                print(f"ℹ️ Failed to close cloudflared log handle: {exc}", file=sys.stderr)
+                agent_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                agent_proc.kill()
+                agent_proc.wait(timeout=3)
 
 
 if __name__ == "__main__":

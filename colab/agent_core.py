@@ -25,6 +25,7 @@ TEXT = {".swift",".py",".yaml",".yml",".json",".txt",".md",".plist",".js",".ts",
 PAYLOADS = {"AGENT_B64":"colab/colab_agent.py", "CATALOG_B64":"colab/model_catalog.json",
             "CORE_B64":"colab/agent_core.py", "WORKER_B64":"colab/rpc_worker.py",
             "BACKEND_TEMPLATES_B64":"colab/backend_templates.py",
+            "TUNNEL_B64":"colab/tunnel_manager.py",
             "WHATIF_CHAPTERS_B64":"colab/whatif_chapters.py"}
 NOTEBOOKS = ("colab/ColabDeck_Launcher.ipynb","colab/Kaggle_Launcher.ipynb")
 SECRET = re.compile(r"(?i)(?:gh[pousr]_[a-z0-9]{25,}|github_pat_[\w]{25,}|AIza[\w-]{30,}|sk-[a-z0-9_-]{20,}|xoxb-[a-z0-9-]{20,}|hf_[a-z0-9]{25,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
@@ -521,7 +522,7 @@ class Project:
             nb=json.loads(before)
             src="".join(nb["cells"][1]["source"])
             for key,rel in PAYLOADS.items():
-                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64", "WHATIF_CHAPTERS_B64") and not self.path(rel).exists() and key not in src:
+                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64", "WHATIF_CHAPTERS_B64", "TUNNEL_B64") and not self.path(rel).exists() and key not in src:
                     continue  # Legacy checkout predating the separate development engine.
                 b64=base64.b64encode(zlib.compress(self.data(rel),9)).decode()
                 wrapped="\n".join(b64[i:i+100] for i in range(0,len(b64),100))
@@ -541,7 +542,7 @@ class Project:
             pat=r'(?m)^'+key+r' = (?:"""\s*([A-Za-z0-9+/=\s]+?)\s*"""|"([^"]+)")$'
             match=re.search(pat,src)
             if not match:
-                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64", "WHATIF_CHAPTERS_B64") and not self.path(rel).exists():
+                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64", "WHATIF_CHAPTERS_B64", "TUNNEL_B64") and not self.path(rel).exists():
                     continue
                 raise ValueError(f"{name} missing {key}")
             raw_b64=re.sub(r"\s+","",match.group(1) or match.group(2) or "")

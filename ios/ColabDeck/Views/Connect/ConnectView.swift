@@ -248,6 +248,12 @@ struct ConnectView: View {
                 }
             }
 
+            if session.notificationsEnabled {
+                Toggle("إشعارات المهام عبر APNs", isOn: $session.remotePush)
+                Text("اختياري. يُرسَل معرّف الجهاز للسيرفرات المتصلة ووسيط الإشعارات المهيأ. لا يُرسل نص المحادثة.")
+                    .font(.caption2).foregroundStyle(.secondary)
+                if !session.pushStatus.isEmpty { Text(session.pushStatus).font(.caption) }
+            }
             if let err = session.backgroundService.lastError {
                 Text(err)
                     .font(.caption)
@@ -575,6 +581,15 @@ struct ConnectView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
 
+            Toggle("استعادة الاتصال تلقائيًا", isOn: $session.autoTunnelRecovery)
+            if let routes = session.health?.tunnelOrigins, !routes.isEmpty {
+                Text("مسارات الخادم المهيأة").font(.caption.bold())
+                ForEach(routes, id: \.self) { origin in
+                    Label(origin, systemImage: origin == session.baseURL ? "checkmark.circle" : "network")
+                        .font(.caption2).lineLimit(1)
+                }
+            }
+            if !session.tunnelNotice.isEmpty { Text(session.tunnelNotice).font(.caption) }
             TextField("https://xxxx.trycloudflare.com", text: $session.baseURL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()

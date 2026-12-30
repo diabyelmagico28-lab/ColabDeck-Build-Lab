@@ -264,6 +264,11 @@ struct AgentWorkspaceView: View {
             }
             .onChange(of: session.connectionState) { _, newState in
                 if newState.isConnected {
+                    if let workspace = currentRun?.workspaceID,
+                       let next = session.client(forWorkspaceID: workspace), next !== activeRunClient {
+                        pollTask?.cancel()
+                        pollTask = nil
+                    }
                     Task {
                         if session.skills.isEmpty {
                             await session.refreshSkills()
@@ -271,6 +276,14 @@ struct AgentWorkspaceView: View {
                         await loadSpecialists()
                         await resumeActiveAgentRunIfNeeded()
                     }
+                }
+            }
+            .onChange(of: session.routeChange) { _, _ in
+                if let run = currentRun, let workspace = run.workspaceID,
+                   let next = session.client(forWorkspaceID: workspace), next !== activeRunClient {
+                    pollTask?.cancel()
+                    pollTask = nil
+                    Task { await reconnectRun(run) }
                 }
             }
             .onChange(of: runHandoff) { _, value in
@@ -292,10 +305,35 @@ struct AgentWorkspaceView: View {
         }
     }
 
+    private struct HistoryItem: Identifiable {
+        let source: String
+        let client: ColabAPIClient
+        let run: AgentRunResponse
+        var id: String { client.baseURLString + "|" + run.runID }
+    }
+    @State private var historyItems: [HistoryItem] = []
+    @State private var historyNotice = ""
+    @State private var loadingHistory = false
+
     private func loadRunsHistory() async {
-        guard let api = session.client else { return }
-        if let runs = try? await api.fetchAgentRuns() {
-            recentRuns = runs
+        guard !loadingHistory else { return }
+        loadingHistory = true
+        defer { loadingHistory = false }
+        historyItems = []
+        historyNotice = ""
+        for source in session.historySources {
+            guard !Task.isCancelled else { return }
+            if let id = source.workspace, session.client(forWorkspaceID: id) == nil {
+                historyNotice = session.workspaceNotice(id)
+                continue
+            }
+            do {
+                let runs = try await source.client.fetchAgentRuns()
+                for run in runs {
+                    guard run.workspaceID == source.workspace else { continue }
+                    historyItems.append(HistoryItem(source: source.name, client: source.client, run: run))
+                }
+            } catch { historyNotice = "تعذر تحميل سجل " + source.name }
         }
     }
 
@@ -823,6 +861,9 @@ struct AgentWorkspaceView: View {
                 statusBadge(run.status)
             }
 
+            if let client = activeRunClient {
+                DeckTerminalButton(run: run, client: client)
+            }
             AgentRunProgressView(run: run)
             if run.mode == "develop" {
                 DevelopmentProgress(run: run, client: activeRunClient, instruction: $nextDevelopmentInstruction)
@@ -1012,37 +1053,41 @@ struct AgentWorkspaceView: View {
     private var runsHistorySheet: some View {
         NavigationStack {
             List {
-                if recentRuns.isEmpty {
+                if loadingHistory { ProgressView() }
+                if !historyNotice.isEmpty { Text(historyNotice).foregroundStyle(.orange) }
+                if historyItems.isEmpty && !loadingHistory {
                     Text("لا توجد مهام سابقة بعد.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(recentRuns) { item in
+                    ForEach(historyItems) { item in
                         Button {
-                            currentRun = item
-                            activeRunClient = session.client
-                            showRunsHistorySheet = false
-                            if item.status == "running" || item.status == "queued" || item.status == "awaiting_approval",
-                               let api = session.client {
-                                isRunning = true
-                                pollTask?.cancel()
-                                pollTask = Task { await pollRunLoop(runID: item.runID, api: api) }
-                            } else {
-                                isRunning = false
+                            guard let api = session.ownerClient(item.run.workspaceID, legacy: item.client) else {
+                                historyNotice = session.workspaceNotice(item.run.workspaceID)
+                                return
                             }
+                            pollTask?.cancel()
+                            pollTask = nil
+                            currentRun = item.run
+                            activeRunClient = api
+                            activeRunNodeName = item.source
+                            isRunning = false
+                            showRunsHistorySheet = false
+                            Task { await reconnectRun(item.run) }
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.goal)
+                                    Text(item.source).font(.caption.bold()).foregroundStyle(.secondary)
+                                    Text(item.run.goal)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
-                                    Text("\(item.steps.count) خطوات • \(item.mode)")
+                                    Text("\(item.run.steps.count) خطوات • \(item.run.mode)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                statusBadge(item.status)
+                                statusBadge(item.run.status)
                             }
                         }
                         .buttonStyle(.plain)
@@ -1115,6 +1160,7 @@ struct AgentWorkspaceView: View {
         guard !modelToUse.isEmpty else { isRunning = false; return }
         do {
             let started = try await api.startAgentRun(
+                requestScope: "agent." + session.startScope(for: api),
                 goal: cleanGoal,
                 model: modelToUse,
                 mode: mode,
@@ -1144,8 +1190,9 @@ struct AgentWorkspaceView: View {
     }
 
     private func pauseActiveRun() async {
-        guard let runID = currentRun?.runID, let api = activeRunClient ?? session.client else { return }
-        try? await api.pauseAgentRun(runID: runID)
+        guard let runID = currentRun?.runID, let api = session.ownerClient(currentRun?.workspaceID, legacy: activeRunClient) else { return }
+        do { try await api.pauseAgentRun(runID: runID) }
+        catch { errorMessage = error.localizedDescription; return }
         session.statusBanner = "تم طلب الإيقاف المؤقت — سيتم حفظ نقطة الاستكمال."
         if let refreshed = try? await api.pollAgentRun(runID: runID) {
             currentRun = refreshed
@@ -1167,8 +1214,7 @@ struct AgentWorkspaceView: View {
             runHandoff = ""
             return
         }
-        let api = handoff.workspaceID.flatMap { session.client(forWorkspaceID: $0) }
-            ?? (session.client?.baseURLString == handoff.host ? session.client :
+        let api = session.ownerClient(handoff.workspaceID, legacy: session.client?.baseURLString == handoff.host ? session.client :
                 session.poolNodes.first(where: { $0.isEnabled && ColabAPIClient.normalizeBaseURL($0.baseURL) == handoff.host })
                     .flatMap { session.nodeClient(for: $0) })
         guard let api else {
@@ -1194,10 +1240,11 @@ struct AgentWorkspaceView: View {
     }
 
     private func reconnectRun(_ run: AgentRunResponse) async {
-        let api = run.workspaceID.flatMap { session.client(forWorkspaceID: $0) } ?? activeRunClient
+        let api = session.ownerClient(run.workspaceID, legacy: activeRunClient)
         guard let api else { errorMessage = "اتصل بمساحة العمل الأصلية أولًا."; return }
         do {
             let refreshed = try await api.pollAgentRun(runID: run.runID)
+            guard currentRun?.runID == run.runID, currentRun?.workspaceID == run.workspaceID else { return }
             guard run.workspaceID == nil || refreshed.workspaceID == run.workspaceID else {
                 throw URLError(.cannotParseResponse)
             }
@@ -1214,7 +1261,7 @@ struct AgentWorkspaceView: View {
 
     private func resumeRun(_ runID: String, addTokens: Int = 0) async {
         guard let run = currentRun, run.runID == runID,
-              let api = run.workspaceID.flatMap({ session.client(forWorkspaceID: $0) }) ?? activeRunClient else {
+              let api = session.ownerClient(run.workspaceID, legacy: activeRunClient) else {
             errorMessage = "اتصل بمساحة العمل الأصلية أولًا."
             return
         }
@@ -1242,7 +1289,7 @@ struct AgentWorkspaceView: View {
 
     private func retryRun(_ runID: String) async {
         guard let run = currentRun, run.runID == runID,
-              let api = run.workspaceID.flatMap({ session.client(forWorkspaceID: $0) }) ?? activeRunClient else { return }
+              let api = session.ownerClient(run.workspaceID, legacy: activeRunClient) else { return }
         errorMessage = nil
         isRunning = true
         do {
@@ -1266,8 +1313,9 @@ struct AgentWorkspaceView: View {
         pollTask?.cancel()
         pollTask = nil
         isRunning = false
-        if let runID = runID, let api = activeRunClient ?? session.client {
-            try? await api.cancelAgentRun(runID: runID)
+        if let runID = runID, let api = session.ownerClient(currentRun?.workspaceID, legacy: activeRunClient) {
+            do { try await api.cancelAgentRun(runID: runID) }
+            catch { errorMessage = error.localizedDescription; return }
             if let refreshed = try? await api.pollAgentRun(runID: runID) {
                 currentRun = refreshed
             }
@@ -1299,7 +1347,7 @@ struct AgentWorkspaceView: View {
                     let key = "\(updated.runID):\(pending.tool):\(pending.actionID ?? pending.summary)"
                     if notifiedApprovalKey != key {
                         notifiedApprovalKey = key
-                        if session.notificationsEnabled {
+                        if session.notificationsEnabled && !session.hasPush(api) {
                             session.notifications.notify(
                                 title: "⏳ الوكيل ينتظر موافقتك",
                                 body: "راجع الطلب داخل التطبيق."
@@ -1317,10 +1365,10 @@ struct AgentWorkspaceView: View {
                         }
                     }
                     isRunning = false
-                    if session.notificationsEnabled && updated.status != "cancelled" && updated.status != "paused" {
+                    if session.notificationsEnabled && !session.hasPush(api) && updated.status != "cancelled" && updated.status != "paused" {
                         session.notifications.notify(
                             title: updated.status == "completed" ? "✅ اكتملت مهمة الوكيل" : "❌ فشلت مهمة الوكيل",
-                            body: updated.finalAnswer ?? updated.error ?? updated.goal
+                            body: "افتح التطبيق لمراجعة النتيجة."
                         )
                     }
                     return
@@ -1338,7 +1386,7 @@ struct AgentWorkspaceView: View {
     }
 
     private func respondToApproval(runID: String, approved: Bool, expected: String?) async {
-        guard let api = activeRunClient ?? session.client, !approvalBusy, let run = currentRun, run.runID == runID,
+        guard let api = session.ownerClient(currentRun?.workspaceID, legacy: activeRunClient), !approvalBusy, let run = currentRun, run.runID == runID,
               let pending = run.pendingAction, pending.actionID == expected else { return }
         approvalBusy = true
         defer { approvalBusy = false }
@@ -1361,7 +1409,7 @@ struct AgentWorkspaceView: View {
                 note = reply.text
                 usageTokens = reply.totalTokens
             }
-            guard currentRun?.pendingAction?.actionID == expected, currentRun?.runID == runID, (activeRunClient ?? session.client) === api else { return }
+            guard currentRun?.pendingAction?.actionID == expected, currentRun?.runID == runID, (session.ownerClient(currentRun?.workspaceID, legacy: activeRunClient)) === api else { return }
             try await api.approveAgentAction(runID: runID, approved: approved, note: note, actionID: expected, usageTokens: usageTokens)
             approvalNote = ""
             if let cur = currentRun, cur.runID == runID, cur.pendingAction?.actionID == expected {

@@ -5,6 +5,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var session: SessionManager
+    @AppStorage("deck.openPush") private var openPush = false
     @State private var selectedTab = 1
     @State private var more = false
     @State private var busy = false
@@ -146,6 +147,12 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+        .onChange(of: openPush, initial: true) { _, open in
+            if open { selectedTab = 3; openPush = false }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .deckPushChanged)) { _ in
+            Task { await session.syncPush() }
         }
         .onChange(of: session.clusterChatRequest) { _, request in
             if request != nil { selectedTab = 1 }

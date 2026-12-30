@@ -2,6 +2,40 @@ import XCTest
 @testable import ColabDeck
 
 final class ContractTests: XCTestCase {
+    func testTrackingStopIsNotBuildCancellation() {
+        XCTAssertTrue(ChatSupervisorRouter.stopsBuildTracking("وقف متابعة البناء"))
+        XCTAssertTrue(ChatSupervisorRouter.stopsBuildTracking("أوقف متابعة الـBuild"))
+        XCTAssertFalse(ChatSupervisorRouter.stopsBuildTracking("وقف البناء"))
+        XCTAssertFalse(ChatSupervisorRouter.stopsBuildTracking("اشرح وقف متابعة البناء"))
+        XCTAssertFalse(ChatSupervisorRouter.stopsBuildTracking("وقف متابعة البناء وارفع"))
+    }
+
+    func testACPActivity() throws {
+        let acpFixture = #"{"replay":true,"messages":[{"method":"session/update","params":{"sessionId":"r","update":{"sessionUpdate":"tool_call","toolCallId":"s","title":"read","status":"completed"}}},{"method":"session/request_permission","params":{"sessionId":"r","toolCall":{"toolCallId":"a","title":"edit"},"options":[{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}]}"#
+        let feed = try JSONDecoder().decode(ACPActivity.self, from: Data(acpFixture.utf8))
+        XCTAssertEqual(feed.messages.first?.params.update?.toolCallId, "s")
+        XCTAssertEqual(feed.messages.last?.params.toolCall?.toolCallId, "a")
+        let delta = ACPActivity(workspaceID: nil, cursor: "2", replay: false, messages: feed.messages)
+        XCTAssertEqual(delta.merged(with: feed, pendingID: "a").messages.count, 2)
+        XCTAssertEqual(delta.merged(with: feed, pendingID: nil).messages.count, 1)
+    }
+
+    @MainActor func testMissingWorkspaceNeverFallsBackToPrimary() {
+        let session = SessionManager()
+        let legacy = ColabAPIClient(baseURL: "https://example.invalid", token: "test")
+        XCTAssertNil(session.ownerClient(UUID().uuidString, legacy: legacy))
+        XCTAssertTrue(session.ownerClient(nil, legacy: legacy) === legacy)
+    }
+
+    func testTunnelProofAndOrigins() {
+        XCTAssertEqual(ColabAPIClient.tunnelProof(nonce: String(repeating: "a", count: 32), token: "test-key-for-probe-only"),
+                       "7f64baa1f839d0ead086a1f472fa3a0be142f8d78f56c8d1637e85e890334d75")
+        XCTAssertTrue(ColabAPIClient.validTunnelOrigin("https://node.example:443"))
+        for bad in ["http://node.example", "https://a@node.example", "https://host/path", "https://host?query", "https://node:65536"] {
+            XCTAssertFalse(ColabAPIClient.validTunnelOrigin(bad))
+        }
+    }
+
     func testGeminiModelValidation() {
         XCTAssertTrue(GeminiClient.valid("gemini-2.5-flash"))
         XCTAssertTrue(GeminiClient.valid("gemini-2.5-pro-preview"))
