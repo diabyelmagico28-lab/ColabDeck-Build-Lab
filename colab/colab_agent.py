@@ -14194,6 +14194,68 @@ def whatif_execute_endpoint(req: WhatIfExecuteRequest) -> Dict[str, Any]:
     return wc.get_run_status(out_dir, clean)
 
 
+_ALLOWED_GGUF_QUANTS: Tuple[str, ...] = ("Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0", "Q4_0")
+
+
+def _quantize_gguf_sync(source_path: str, quant_type: str = "Q4_K_M") -> Dict[str, Any]:
+    qt = (quant_type or "").strip().upper()
+    if qt not in _ALLOWED_GGUF_QUANTS:
+        raise ValueError(f"Unsupported quant_type. Allowed: {', '.join(_ALLOWED_GGUF_QUANTS)}")
+    src = _resolve_safe_gguf_path(source_path)
+    if src.is_symlink() or not src.is_file():
+        raise ValueError("Source GGUF file not found inside allowed workspace.")
+    quant_bin = shutil.which("llama-quantize")
+    if not quant_bin:
+        raise RuntimeError("أداة llama-quantize غير مثبّتة على الخادم حاليًا.")
+    out_name = f"{src.stem}-{qt.lower()}.gguf"
+    dest = (src.parent / out_name).resolve()
+    if dest == src:
+        raise ValueError("Output path matches source path.")
+    cmd = [quant_bin, str(src), str(dest), qt]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:320]
+        raise RuntimeError(f"llama-quantize failed: {err}")
+    if not dest.is_file() or dest.stat().st_size <= 0:
+        raise RuntimeError("llama-quantize produced no output file.")
+    size_bytes = dest.stat().st_size
+    return {
+        "status": "completed",
+        "quant_type": qt,
+        "source_path": str(src),
+        "output_path": str(dest),
+        "size_bytes": size_bytes,
+        "message": f"تم ضغط النموذج إلى {dest.name} ({round(size_bytes / (1024 ** 3), 2)} GB).",
+    }
+
+
+class QuantizeGGUFRequest(BaseModel):
+    source_path: str = Field(min_length=1, max_length=512)
+    quant_type: str = Field(default="Q4_K_M", max_length=16)
+
+
+@app.post("/api/models/quantize", dependencies=[Depends(verify_token)])
+def quantize_gguf_endpoint(req: QuantizeGGUFRequest) -> Dict[str, Any]:
+    qt = (req.quant_type or "").strip().upper()
+    if qt not in _ALLOWED_GGUF_QUANTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported quant_type. Allowed: {', '.join(_ALLOWED_GGUF_QUANTS)}")
+    try:
+        src = _resolve_safe_gguf_path(req.source_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if src.is_symlink() or not src.is_file():
+        raise HTTPException(status_code=404, detail="Source GGUF file not found inside allowed workspace.")
+    if not shutil.which("llama-quantize"):
+        raise HTTPException(status_code=501, detail="أداة llama-quantize غير مثبّتة على الخادم حاليًا. استخدم نسخة GGUF مضغوطة جاهزة أو ثبّت llama.cpp.")
+    try:
+        with GPU_LOCK:
+            return _quantize_gguf_sync(req.source_path, qt)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 if __name__ == "__main__":
     import uvicorn
 

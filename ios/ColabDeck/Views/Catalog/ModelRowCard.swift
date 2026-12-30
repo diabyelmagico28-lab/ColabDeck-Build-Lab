@@ -72,6 +72,13 @@ struct ModelRowCard: View {
                             .padding(.vertical, 3)
                             .background(Color.orange.opacity(0.18), in: Capsule())
                             .foregroundStyle(.orange)
+                    } else if model.category == .llm {
+                        Text("مفلتر قياسي")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.secondary)
                     }
                 }
             }

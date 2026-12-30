@@ -6,6 +6,14 @@ struct ModelCatalogView: View {
     @State private var searchText = ""
     @AppStorage("deck.model.favorites") private var savedFavorites = ""
     @State private var favoritesOnly = false
+    @State private var safetyFilter = "all"
+    @State private var pendingInstallModel: AIModelItem?
+    @State private var showGGUFQuantSheet = false
+    @State private var quantSourcePath = ""
+    @State private var quantTarget = "Q4_K_M"
+    @State private var quantStatusMessage: String?
+    @State private var quantErrorMessage: String?
+    @State private var isQuantizing = false
     @State private var compareIDs: Set<String> = []
     @State private var comparing = false
     @State private var studioModel: AIModelItem?
@@ -32,12 +40,19 @@ struct ModelCatalogView: View {
     private var filteredModels: [AIModelItem] {
         session.catalog.filter { item in
             let matchesCat = (selectedCategory == nil) || (item.category == selectedCategory)
+            let matchesSafety: Bool = {
+                switch safetyFilter {
+                case "uncensored": return item.uncensored
+                case "filtered": return item.category == .llm && !item.uncensored
+                default: return true
+                }
+            }()
             let matchesSearch = searchText.isEmpty
                 || item.name.localizedCaseInsensitiveContains(searchText)
                 || item.arabicSummary.localizedCaseInsensitiveContains(searchText)
                 || item.id.localizedCaseInsensitiveContains(searchText)
                 || item.tags.contains { $0.localizedCaseInsensitiveContains(searchText) }
-            return matchesCat && matchesSearch && (!favoritesOnly || favorites.contains(item.id))
+            return matchesCat && matchesSafety && matchesSearch && (!favoritesOnly || favorites.contains(item.id))
         }
     }
 
@@ -100,7 +115,11 @@ struct ModelCatalogView: View {
                                         isActive: session.activeModelID == model.id || session.activeModelID == model.repoOrTag,
                                         progress: session.installProgress[model.id] ?? session.installProgress[model.repoOrTag],
                                         onInstall: {
-                                            Task { await session.installModel(model.id, category: model.category) }
+                                            if model.compatibility == .incompatible || model.compatibility == .quantized {
+                                                pendingInstallModel = model
+                                            } else {
+                                                Task { await session.installModel(model.id, category: model.category) }
+                                            }
                                         },
                                         onSelect: {
                                             if model.category == .llm {
@@ -144,7 +163,16 @@ struct ModelCatalogView: View {
                         }
                         .accessibilityLabel("تفريغ الذاكرة")
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            quantErrorMessage = nil
+                            quantStatusMessage = nil
+                            showGGUFQuantSheet = true
+                        } label: {
+                            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        }
+                        .accessibilityLabel("ضغط ملف GGUF")
+
                         Button {
                             importError = nil
                             importPlan = nil
@@ -185,6 +213,37 @@ struct ModelCatalogView: View {
             }
             .sheet(isPresented: $showCustomPullSheet) {
                 importAnalyzerSheet
+            }
+            .sheet(isPresented: $showGGUFQuantSheet) {
+                ggufQuantSheet
+            }
+            .alert("تحذير حجم الذاكرة (VRAM)", isPresented: Binding(
+                get: { pendingInstallModel != nil },
+                set: { if !$0 { pendingInstallModel = nil } }
+            )) {
+                Button("اختيار نسخة أصغر (Q4)") {
+                    if let m = pendingInstallModel {
+                        customTag = m.repoOrTag
+                        importSource = m.repoOrTag.lowercased().hasPrefix("hf.co/") ? "huggingface" : "ollama"
+                        importCategory = m.category == .videoGen ? "video_gen" : "llm"
+                        importQuant = "Q4"
+                        importPlan = nil
+                        importError = nil
+                        showCustomPullSheet = true
+                    }
+                    pendingInstallModel = nil
+                }
+                Button("تثبيت على أي حال") {
+                    if let m = pendingInstallModel {
+                        Task { await session.installModel(m.id, category: m.category) }
+                    }
+                    pendingInstallModel = nil
+                }
+                Button("إلغاء", role: .cancel) { pendingInstallModel = nil }
+            } message: {
+                if let m = pendingInstallModel {
+                    Text("\(m.name) مصنّف «\(m.compatibility.arabicBadge)» (يتطلب \(m.minVRAMGB)–\(m.recommendedVRAMGB) GB VRAM). هل تريد تحليل نسخة Q4 أصغر أو المتابعة كما هو؟")
+                }
             }
         }
     }
@@ -441,8 +500,15 @@ struct ModelCatalogView: View {
                     Button("مسح") { compareIDs.removeAll() }
                 }
                 chipButton(title: "المفضلة", isSelected: favoritesOnly) { favoritesOnly.toggle() }
-                chipButton(title: "الكل", isSelected: selectedCategory == nil && !favoritesOnly) {
+                chipButton(title: "قيود أقل", isSelected: safetyFilter == "uncensored") {
+                    safetyFilter = (safetyFilter == "uncensored") ? "all" : "uncensored"
+                }
+                chipButton(title: "مفلتر قياسي", isSelected: safetyFilter == "filtered") {
+                    safetyFilter = (safetyFilter == "filtered") ? "all" : "filtered"
+                }
+                chipButton(title: "الكل", isSelected: selectedCategory == nil && !favoritesOnly && safetyFilter == "all") {
                     favoritesOnly = false
+                    safetyFilter = "all"
                     selectedCategory = nil
                 }
                 ForEach(ModelCategory.allCases) { cat in
@@ -451,6 +517,66 @@ struct ModelCatalogView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var ggufQuantSheet: some View {
+        NavigationStack {
+            Form {
+                Section("ضغط ملف GGUF محليًا على الخادم") {
+                    TextField("مسار ملف .gguf داخل workspace", text: $quantSourcePath)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .environment(\.layoutDirection, .leftToRight)
+                    Picker("درجة الضغط المستهدفة", selection: $quantTarget) {
+                        ForEach(["Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0", "Q4_0"], id: \.self) { q in
+                            Text(q).tag(q)
+                        }
+                    }
+                    Button {
+                        Task { await submitGGUFQuantize() }
+                    } label: {
+                        HStack {
+                            if isQuantizing { ProgressView().controlSize(.small) }
+                            Text("بدء الضغط عبر llama-quantize")
+                        }
+                    }
+                    .disabled(isQuantizing || session.client == nil || quantSourcePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Text("يتطلب تثبيت أداة llama-quantize على خادم Colab/Kaggle. لا يستبدل الملف الأصلي.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let msg = quantStatusMessage {
+                    Section { Text(msg).font(.caption).foregroundStyle(.green) }
+                }
+                if let err = quantErrorMessage {
+                    Section { Text(err).font(.caption).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("ضغط GGUF")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("إغلاق") { showGGUFQuantSheet = false }
+                }
+            }
+        }
+    }
+
+    private func submitGGUFQuantize() async {
+        guard let api = session.client else { return }
+        isQuantizing = true
+        quantErrorMessage = nil
+        quantStatusMessage = nil
+        defer { isQuantizing = false }
+        do {
+            let res = try await api.quantizeGGUF(
+                sourcePath: quantSourcePath.trimmingCharacters(in: .whitespacesAndNewlines),
+                quantType: quantTarget
+            )
+            quantStatusMessage = res.message
+        } catch {
+            quantErrorMessage = error.localizedDescription
         }
     }
 

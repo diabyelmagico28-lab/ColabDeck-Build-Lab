@@ -1905,6 +1905,18 @@ extension ColabAPIClient {
         return try JSONDecoder().decode(WhatIfRunStatus.self, from: data)
     }
 
+    func quantizeGGUF(sourcePath: String, quantType: String) async throws -> GGUFQuantizeResult {
+        struct Payload: Encodable {
+            let source_path: String
+            let quant_type: String
+        }
+        let body = try JSONEncoder().encode(Payload(source_path: sourcePath, quant_type: quantType))
+        let req = try makeRequest(path: "/api/models/quantize", method: "POST", body: body, timeoutInterval: 300)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(GGUFQuantizeResult.self, from: data)
+    }
+
     func executeWhatIfRun(filmName: String, masterAudioRelpath: String? = nil) async throws -> WhatIfRunStatus {
         struct Payload: Encodable {
             let film_name: String

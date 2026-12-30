@@ -1197,6 +1197,15 @@ struct AppIconResult: Decodable {
     let summary: String
 }
 
+struct GGUFQuantizeResult: Decodable {
+    let status: String
+    let quant_type: String
+    let source_path: String
+    let output_path: String?
+    let size_bytes: Int?
+    let message: String
+}
+
 struct WhatIfChapterItem: Decodable, Identifiable {
     let index: Int
     let filename: String

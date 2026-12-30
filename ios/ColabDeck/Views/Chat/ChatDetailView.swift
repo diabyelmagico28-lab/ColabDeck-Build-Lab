@@ -113,6 +113,7 @@ struct ChatDetailView: View {
     @State private var editProposal: BrowserProposal?
     @State private var selectedHost = "auto"
     @AppStorage("deck.localSupervisor") private var localSupervisor = true
+    @AppStorage("deck.geminiSupervisor") private var geminiSupervisor = false
     @State private var supervisorDecision: ChatRouteDecision?
     @State private var supervisorRun: AgentRunResponse?
     @State private var supervisorRunClient: ColabAPIClient?
@@ -894,6 +895,7 @@ struct ChatDetailView: View {
     private var supervisorModeMenu: some View {
         Menu {
             Toggle("تصنيف بالنموذج المحلي", isOn: $localSupervisor)
+            Toggle("تصنيف بـ Gemini (يستهلك حصة)", isOn: $geminiSupervisor)
             ForEach(ChatSupervisorMode.allCases) { m in
                 Button {
                     supervisorModeRaw = m.rawValue
@@ -916,6 +918,7 @@ struct ChatDetailView: View {
             HStack(spacing: 8) {
                 Menu {
                     Toggle("تصنيف بالنموذج المحلي", isOn: $localSupervisor)
+                    Toggle("تصنيف بـ Gemini (يستهلك حصة)", isOn: $geminiSupervisor)
                     ForEach(ChatSupervisorMode.allCases) { m in
                         Button {
                             supervisorModeRaw = m.rawValue
@@ -1753,7 +1756,7 @@ struct ChatDetailView: View {
         }
         let recent = sortedMessages.suffix(8).map { (role: $0.role, content: $0.content) }
         let routedForHint = session.routedClient(for: .agent, preferredModel: conversation.modelID) ?? session.client
-        let decision = await ChatSupervisorRouter.route(
+        var decision = await ChatSupervisorRouter.route(
             message: prompt,
             recentMessages: recent,
             model: cloud ? nil : conversation.modelID,
@@ -1761,6 +1764,17 @@ struct ChatDetailView: View {
             api: routedForHint,
             useLLM: localSupervisor && !cloud && !conversation.modelID.hasPrefix("distributed:")
         )
+        if geminiSupervisor && cloud && decision.confidence < 0.85,
+           let gModel = conversation.geminiModel, GeminiClient.valid(gModel),
+           let key = KeychainHelper.load(account: GeminiClient.account) {
+            decision = await refineDecisionWithGemini(
+                base: decision,
+                prompt: prompt,
+                recent: recent,
+                model: gModel,
+                apiKey: key
+            )
+        }
 
         guard decision.shouldDelegate else {
             startStreamingResponse(imagesToSend: imagesToSend)
@@ -2532,6 +2546,72 @@ private struct ChatPhotoPreview: View {
         .task(id: url) {
             let bytes = await Task.detached(priority: .utility) { [url] in try? Data(contentsOf: url) }.value
             if !Task.isCancelled, let bytes { photo = UIImage(data: bytes) }
+        }
+    }
+}
+
+private extension ChatDetailView {
+    func refineDecisionWithGemini(
+        base: ChatRouteDecision,
+        prompt: String,
+        recent: [(role: String, content: String)],
+        model: String,
+        apiKey: String
+    ) async -> ChatRouteDecision {
+        struct Parsed: Decodable {
+            let should_delegate: Bool
+            let intent_category: String?
+            let primary_agent: String?
+            let selected_agents: [String]?
+            let suggested_action: String?
+            let confidence: Double?
+            let reason_ar: String?
+            let refined_goal: String?
+        }
+        let history = recent.suffix(6).map { "\($0.role): \(String($0.content.prefix(350)))" }.joined(separator: "\n")
+        let validActions = Set(["chat", "agent_run", "browser_task", "video_studio", "gpu_dashboard"])
+        let system = "Reply ONLY with JSON: {\"should_delegate\":bool,\"intent_category\":str,\"primary_agent\":str,\"selected_agents\":[str],\"suggested_action\":\"chat\"|\"agent_run\"|\"browser_task\"|\"video_studio\"|\"gpu_dashboard\",\"confidence\":0-1,\"reason_ar\":str,\"refined_goal\":str}. Resolve Egyptian Arabic/MSA/English follow-ups from conversation context. Keep casual greetings as should_delegate=false."
+        let userMsg = "Recent conversation:\n\(history)\n\nLatest user message:\n\(String(prompt.prefix(1200)))"
+        let client = GeminiClient(key: apiKey)
+        do {
+            var buf = ""
+            for try await ev in client.stream(
+                model: model,
+                messages: [OutgoingChatMessage(role: "user", content: userMsg)],
+                prompt: system,
+                images: nil
+            ) {
+                if ev.error != nil { return base }
+                buf += ev.token
+                if buf.utf8.count > 8192 { return base }
+                if ev.done { break }
+            }
+            guard let start = buf.firstIndex(of: "{"), let end = buf.lastIndex(of: "}") else { return base }
+            let slice = String(buf[start...end])
+            let p = try JSONDecoder().decode(Parsed.self, from: Data(slice.utf8))
+            let action = (p.suggested_action.flatMap { validActions.contains($0) ? $0 : nil }) ?? base.suggestedAction
+            let prim = (p.primary_agent?.isEmpty == false) ? p.primary_agent! : base.primaryAgent
+            let nameMap = Dictionary(uniqueKeysWithValues: SpecialistAgentItem.fallbackRoster.map { ($0.id, $0.name) })
+            let goal = (p.refined_goal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? String(p.refined_goal!.prefix(1200))
+                : base.refinedGoal
+            return ChatRouteDecision(
+                shouldDelegate: p.should_delegate,
+                confidence: min(0.99, max(0.0, p.confidence ?? base.confidence)),
+                intentCategory: String((p.intent_category ?? base.intentCategory).prefix(48)),
+                reasonAR: String((p.reason_ar ?? base.reasonAR).prefix(240)),
+                primaryAgent: prim,
+                primaryAgentName: nameMap[prim] ?? base.primaryAgentName,
+                selectedAgents: (p.selected_agents?.isEmpty == false) ? Array(p.selected_agents!.prefix(6)) : base.selectedAgents,
+                recommendedTools: base.recommendedTools,
+                suggestedMode: p.should_delegate ? "orchestrator" : "single",
+                suggestedAction: p.should_delegate ? action : "chat",
+                extractedURL: base.extractedURL,
+                refinedGoal: goal,
+                classifierSource: "gemini_llm"
+            )
+        } catch {
+            return base
         }
     }
 }
