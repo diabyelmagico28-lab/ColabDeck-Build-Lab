@@ -14111,7 +14111,8 @@ def whatif_kit_configure_endpoint(req: WhatIfKitConfigureRequest) -> Dict[str, A
         raise HTTPException(status_code=400, detail="Invalid zip archive.") from exc
 
 
-_WHATIF_ACTIVE_JOBS: Dict[str, threading.Thread] = {}
+_WHATIF_ACTIVE_JOBS: Dict[str, Any] = {}
+_WHATIF_STARTING: set[str] = set()
 
 
 class WhatIfExecuteRequest(BaseModel):
@@ -14144,9 +14145,17 @@ def whatif_execute_endpoint(req: WhatIfExecuteRequest) -> Dict[str, Any]:
 
     with STATE.lock:
         existing = _WHATIF_ACTIVE_JOBS.get(clean)
-        if existing is not None and existing.is_alive():
-            return wc.get_run_status(out_dir, clean)
+        if clean in _WHATIF_STARTING or (existing is not None and not existing.done()):
+            already_running = True
+        else:
+            already_running = False
+            _WHATIF_STARTING.add(clean)
 
+    if already_running:
+        return wc.get_run_status(out_dir, clean)
+
+    future_box: List[Any] = []
+    try:
         wc._write_run_status(out_dir, {
             "film_name": clean,
             "state": "queued",
@@ -14168,12 +14177,19 @@ def whatif_execute_endpoint(req: WhatIfExecuteRequest) -> Dict[str, Any]:
                 AUDIT_LOG.warning("WhatIf render failed for %s: %s", clean, type(exc).__name__)
             finally:
                 with STATE.lock:
-                    if _WHATIF_ACTIVE_JOBS.get(clean) is thread:
+                    _WHATIF_STARTING.discard(clean)
+                    if future_box and _WHATIF_ACTIVE_JOBS.get(clean) is future_box[0]:
                         _WHATIF_ACTIVE_JOBS.pop(clean, None)
 
-        thread = threading.Thread(target=_worker, name=f"whatif-{clean}", daemon=True)
-        _WHATIF_ACTIVE_JOBS[clean] = thread
-        thread.start()
+        fut = _FILMS.submit(_worker)
+        future_box.append(fut)
+        with STATE.lock:
+            _WHATIF_ACTIVE_JOBS[clean] = fut
+            _WHATIF_STARTING.discard(clean)
+    except Exception:
+        with STATE.lock:
+            _WHATIF_STARTING.discard(clean)
+        raise
 
     return wc.get_run_status(out_dir, clean)
 
