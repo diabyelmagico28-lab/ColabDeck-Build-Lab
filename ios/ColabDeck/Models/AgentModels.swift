@@ -1183,3 +1183,191 @@ struct AppUITestResults: Decodable, Identifiable {
     let results: [Result]
     var id: String { results.map(\.framework).joined(separator: "-") }
 }
+
+struct LocalScreenshotAnalyzeResult: Decodable {
+    let model: String
+    let design: ScreenshotDesignSpec
+}
+
+struct AppIconResult: Decodable {
+    let subdir: String
+    let accent_color: String
+    let files_written: [String]
+    let icon_b64: String
+    let summary: String
+}
+
+struct WhatIfChapterItem: Decodable, Identifiable {
+    let index: Int
+    let filename: String
+    let first_shot_idx: Int
+    let last_shot_idx: Int
+    let start_sec: Double
+    let end_sec: Double
+    let start_frame: Int
+    let end_frame: Int
+    let duration_sec: Double
+    let status: String
+    var id: Int { index }
+}
+
+struct WhatIfManifest: Decodable {
+    let film_name: String
+    let width: Int
+    let height: Int
+    let fps: Int
+    let total_duration_sec: Double
+    let target_chapter_sec: Double
+    let voice_profile: String
+    let prefer_gpu: Bool
+    let final_filename: String
+    let chapters: [WhatIfChapterItem]
+}
+
+struct WhatIfRunStatus: Decodable {
+    let film_name: String
+    let state: String
+    let ready: Bool
+    let total_chapters: Int?
+    let completed_chapters: Int?
+    let width: Int?
+    let height: Int?
+    let fps: Int?
+    let total_duration_sec: Double?
+    let download_path: String?
+    let size_bytes: Int?
+    let current_chapter: Int?
+    let error: String?
+}
+
+struct WhatIfShotItem: Codable, Identifiable {
+    let index: Int?
+    let start: Double
+    let end: Double
+    let text: String
+    let camera: String?
+    let transition: String?
+    var id: Int { index ?? Int((start * 1000).rounded()) }
+}
+
+struct WhatIfAutoRunResult: Decodable {
+    struct StatusSummary: Decodable {
+        let film_name: String
+        let state: String
+        let total_duration_sec: Double
+        let total_shots: Int
+        let total_chapters: Int
+        let completed_chapters: Int
+        let download_path: String
+    }
+    let status: StatusSummary
+    let manifest: WhatIfManifest
+    let shots: [WhatIfShotItem]?
+    let has_nvenc: Bool?
+}
+
+struct WhatIfKitStatus: Decodable {
+    let installed: Bool
+    let width: Int?
+    let height: Int?
+    let fps: Int?
+    let gpu_configured: Bool
+    let files: [String]
+    let message: String
+    let has_nvenc: Bool?
+    let patched_files: [String]?
+}
+
+struct WhatIfSFXCue: Decodable {
+    let time_sec: Double
+    let sound: String
+    let gain_db: Double
+}
+
+struct WhatIfShortsClip: Decodable {
+    let index: Int
+    let start_sec: Double
+    let end_sec: Double
+    let duration_sec: Double
+}
+
+struct WhatIfEnrichResult: Decodable {
+    let shots: [WhatIfShotItem]
+    let sfx_cues: [WhatIfSFXCue]
+    let shorts_clips: [WhatIfShortsClip]
+}
+
+struct WhatIfInvalidateResult: Decodable {
+    let invalidated_chapter: Int
+    let filename: String
+    let cached_chapters: [Int]
+}
+
+struct WhatIfQAResult: Decodable {
+    let ok: Bool
+    let issues: [String]
+}
+
+struct WhatIf3DValidationResult: Decodable {
+    let ok: Bool
+    let format: String
+    let version: String?
+    let size_bytes: Int
+    let loader_snippet: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, format, version, size_bytes, loader_snippet
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        format = try c.decode(String.self, forKey: .format)
+        if let s = try? c.decode(String.self, forKey: .version) {
+            version = s
+        } else if let i = try? c.decode(Int.self, forKey: .version) {
+            version = String(i)
+        } else {
+            version = nil
+        }
+        size_bytes = try c.decode(Int.self, forKey: .size_bytes)
+        loader_snippet = try c.decodeIfPresent(String.self, forKey: .loader_snippet)
+    }
+}
+
+struct WhatIfLockResult: Decodable {
+    let locked: Bool?
+    let ok: Bool?
+    let digest: String?
+    let drifted: [String]?
+}
+
+struct WhatIfDispatchResult: Decodable {
+    struct Assignment: Decodable {
+        let node_id: String
+        let chapters: [Int]
+    }
+    let assignments: [Assignment]
+    let parallel_batches: [[Int]]
+}
+
+struct WhatIfMergeResult: Decodable {
+    let final_file: String
+    let size_bytes: Int
+    let chapters_merged: Int
+    let has_master_audio: Bool
+    let download_path: String
+}
+
+struct WhatIfSubtitlesResult: Decodable {
+    let file: String
+    let fmt: String
+    let arabic_voices: [String]
+}
+
+struct WhatIfMetadataResult: Decodable {
+    let title: String
+    let description: String
+    let tags: [String]
+    let timestamps: String
+}

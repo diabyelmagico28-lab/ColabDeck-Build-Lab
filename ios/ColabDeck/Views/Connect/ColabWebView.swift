@@ -159,13 +159,14 @@ struct ColabWebView: UIViewRepresentable {
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "colabDeckPairing")
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
         private let bridge: WebViewControllerBridge
         private let onPairingDetected: (URL) -> Void
         var lastAutoDeliveredLink: String?
         var loadedURLString: String = ""
         var retryTask: Task<Void, Never>?
         var progressObservation: NSKeyValueObservation?
+        private var activeDownloadDestinations: [ObjectIdentifier: URL] = [:]
 
         init(bridge: WebViewControllerBridge, onPairingDetected: @escaping (URL) -> Void) {
             self.bridge = bridge
@@ -391,9 +392,95 @@ struct ColabWebView: UIViewRepresentable {
                 decisionHandler(.cancel, preferences)
                 return
             }
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download, preferences)
+                return
+            }
             preferences.allowsContentJavaScript = true
             preferences.preferredContentMode = bridge.isDesktopMode ? .desktop : .mobile
             decisionHandler(.allow, preferences)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            if !navigationResponse.canShowMIMEType {
+                decisionHandler(.download)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        private func sanitizedDownloadFilename(_ suggested: String) -> String {
+            let trimmed = suggested.replacingOccurrences(of: "\0", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let last = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+            let cleaned = last.replacingOccurrences(of: ":", with: "_").trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+                return "download"
+            }
+            return String(cleaned.prefix(120))
+        }
+
+        func download(
+            _ download: WKDownload,
+            decideDestinationUsing response: URLResponse,
+            suggestedFilename: String,
+            completionHandler: @escaping (URL?) -> Void
+        ) {
+            let fm = FileManager.default
+            let folder = fm.temporaryDirectory
+                .appendingPathComponent("ColabDeckDownloads", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            do {
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                let dest = folder.appendingPathComponent(sanitizedDownloadFilename(suggestedFilename), isDirectory: false)
+                if fm.fileExists(atPath: dest.path) {
+                    try fm.removeItem(at: dest)
+                }
+                activeDownloadDestinations[ObjectIdentifier(download)] = dest
+                completionHandler(dest)
+            } catch {
+                DispatchQueue.main.async {
+                    self.bridge.lastError = "تعذّر تجهيز مسار التحميل: \(error.localizedDescription)"
+                }
+                completionHandler(nil)
+            }
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            guard let dest = activeDownloadDestinations.removeValue(forKey: ObjectIdentifier(download)) else { return }
+            DispatchQueue.main.async {
+                guard let presenter = self.topViewController() else { return }
+                let sheet = UIActivityViewController(activityItems: [dest], applicationActivities: nil)
+                if let pop = sheet.popoverPresentationController {
+                    pop.sourceView = presenter.view
+                    pop.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+                    pop.permittedArrowDirections = []
+                }
+                presenter.present(sheet, animated: true)
+            }
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            if let dest = activeDownloadDestinations.removeValue(forKey: ObjectIdentifier(download)) {
+                try? FileManager.default.removeItem(at: dest.deletingLastPathComponent())
+            }
+            let nsErr = error as NSError
+            if nsErr.code != NSURLErrorCancelled {
+                DispatchQueue.main.async {
+                    self.bridge.lastError = "تعذّر تحميل الملف: \(error.localizedDescription)"
+                }
+            }
         }
 
         func userContentController(

@@ -315,6 +315,164 @@ class WhatIfChaptersTests(unittest.TestCase):
         self.assertIn("00:01:15 الذروة", lines)
         self.assertIn("01:00:05 النهاية", lines)
 
+    def test_kit_status_when_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            status = wc.get_whatif_kit_status(Path(td) / "missing_kit")
+            self.assertFalse(status["installed"])
+            self.assertIn("not installed", status["message"].lower())
+
+    def test_install_whatif_kit_zip_rejects_traversal_symlink_and_bomb(self):
+        import zipfile
+        import stat
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dest = base / "kit"
+
+            # Path traversal
+            z_trav = base / "trav.zip"
+            with zipfile.ZipFile(z_trav, "w") as zf:
+                zf.writestr("../escape.txt", "nope")
+            with self.assertRaises(ValueError):
+                wc.install_whatif_kit_zip(z_trav, dest)
+
+            # Absolute path
+            z_abs = base / "abs.zip"
+            with zipfile.ZipFile(z_abs, "w") as zf:
+                zf.writestr("/tmp/abs.txt", "nope")
+            with self.assertRaises(ValueError):
+                wc.install_whatif_kit_zip(z_abs, dest)
+
+            # Symlink member
+            z_sym = base / "sym.zip"
+            with zipfile.ZipFile(z_sym, "w") as zf:
+                zi = zipfile.ZipInfo("link.txt")
+                zi.create_system = 3
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, "/etc/passwd")
+            with self.assertRaises(ValueError):
+                wc.install_whatif_kit_zip(z_sym, dest)
+
+            # Too many files / bomb guard
+            z_many = base / "many.zip"
+            with zipfile.ZipFile(z_many, "w") as zf:
+                for i in range(6):
+                    zf.writestr(f"f{i}.txt", "x")
+            with self.assertRaises(ValueError):
+                wc.install_whatif_kit_zip(z_many, dest, max_files=3)
+
+            # Uncompressed size limit
+            z_big = base / "big.zip"
+            with zipfile.ZipFile(z_big, "w") as zf:
+                zf.writestr("big.txt", "A" * 2048)
+            with self.assertRaises(ValueError):
+                wc.install_whatif_kit_zip(z_big, dest, max_total_bytes=1024)
+
+    def test_install_and_patch_whatif_kit_720p_27fps_gpu(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            z_ok = base / "kit.zip"
+            with zipfile.ZipFile(z_ok, "w") as zf:
+                zf.writestr("what-if-kit/tools/kit.py", "FPS = 30\nNAME = 'demo'\n")
+                zf.writestr("what-if-kit/engine/core.js", "export const W = 1920, H = 1080, FPS = 30;\n")
+                zf.writestr("what-if-kit/tools/render.py", "ENCODER = ['libx264', '-preset', 'medium']\n")
+            dest = base / "installed"
+            res = wc.install_whatif_kit_zip(z_ok, dest)
+            self.assertEqual(res["files_extracted"], 3)
+            self.assertTrue((dest / "tools/kit.py").is_file())
+
+            patched = wc.patch_whatif_kit_config(dest, width=1280, height=720, fps=27, prefer_gpu=True)
+            self.assertIn("tools/kit.py", patched["patched_files"])
+            self.assertIn("engine/core.js", patched["patched_files"])
+            self.assertIn("tools/render.py", patched["patched_files"])
+            self.assertIn("FPS = 27", (dest / "tools/kit.py").read_text(encoding="utf-8"))
+            self.assertIn("W = 1280, H = 720, FPS = 27", (dest / "engine/core.js").read_text(encoding="utf-8"))
+            render_text = (dest / "tools/render.py").read_text(encoding="utf-8")
+            self.assertIn("COLABDECK_GPU_CONFIG", render_text)
+            self.assertIn("gl-egl", render_text)
+
+            # Idempotent second patch
+            patched2 = wc.patch_whatif_kit_config(dest, width=1280, height=720, fps=27, prefer_gpu=True)
+            self.assertEqual(patched2["patched_files"], [])
+
+            st = wc.get_whatif_kit_status(dest)
+            self.assertTrue(st["installed"])
+            self.assertEqual(st["width"], 1280)
+            self.assertEqual(st["height"], 720)
+            self.assertEqual(st["fps"], 27)
+            self.assertTrue(st["gpu_configured"])
+
+            with self.assertRaises(ValueError):
+                wc.patch_whatif_kit_config(base / "no_such_dir")
+
+    def test_render_pipeline_runs_resumes_and_auto_merges(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            out_dir = base / "out"
+            kit_dir = base / "kit"
+            (kit_dir / "tools").mkdir(parents=True)
+            (kit_dir / "tools" / "render.py").write_text("# stub\n", encoding="utf-8")
+
+            shots = [{"start": 0.0, "end": 40.0}, {"start": 40.0, "end": 80.0}]
+            manifest = wc.build_or_load_manifest(out_dir, "pipe", shots, 80.0, target_chapter_sec=40.0)
+            # Pre-complete chapter 1 to verify resume skips it
+            (out_dir / manifest["chapters"][0]["filename"]).write_bytes(b"ch1")
+            wc.mark_chapter_status(out_dir, manifest, 1, "completed")
+
+            ran = []
+
+            def fake_runner(ch, out_path, _manifest, _kit):
+                ran.append(int(ch["index"]))
+                out_path.write_bytes(b"ch2")
+
+            def fake_merger(o_dir, _manifest, master_audio, ffmpeg_bin):
+                final = o_dir / _manifest["final_filename"]
+                final.write_bytes(b"merged-mp4")
+                return {"final_file": str(final), "size_bytes": final.stat().st_size, "chapters_merged": 2, "has_master_audio": False}
+
+            res = wc.run_chapter_render_pipeline(
+                out_dir=out_dir,
+                manifest=manifest,
+                kit_dir=kit_dir,
+                chapter_runner=fake_runner,
+                merger=fake_merger,
+            )
+            self.assertEqual(ran, [2])
+            self.assertEqual(res["state"], "completed")
+            self.assertTrue(res["ready"])
+            st = wc.get_run_status(out_dir, "pipe")
+            self.assertEqual(st["state"], "completed")
+            self.assertTrue(st["ready"])
+            self.assertEqual(st["completed_chapters"], 2)
+
+    def test_render_pipeline_records_failure_and_requires_kit(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            out_dir = base / "out"
+            shots = [{"start": 0.0, "end": 40.0}, {"start": 40.0, "end": 80.0}]
+            manifest = wc.build_or_load_manifest(out_dir, "fail_pipe", shots, 80.0, target_chapter_sec=40.0)
+
+            with self.assertRaises(ValueError):
+                wc.run_chapter_render_pipeline(out_dir=out_dir, manifest=manifest, kit_dir=base / "missing_kit")
+
+            kit_dir = base / "kit"
+            (kit_dir / "tools").mkdir(parents=True)
+            (kit_dir / "tools" / "render.py").write_text("# stub\n", encoding="utf-8")
+
+            def failing_runner(ch, out_path, _m, _k):
+                if int(ch["index"]) == 1:
+                    out_path.write_bytes(b"ch1")
+                    return
+                raise RuntimeError("GPU OOM on chapter 2")
+
+            with self.assertRaises(RuntimeError):
+                wc.run_chapter_render_pipeline(out_dir=out_dir, manifest=manifest, kit_dir=kit_dir, chapter_runner=failing_runner)
+
+            st = wc.get_run_status(out_dir, "fail_pipe")
+            self.assertEqual(st["state"], "failed")
+            self.assertEqual(st["completed_chapters"], 1)
+            self.assertIn("OOM", st.get("error", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

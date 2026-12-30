@@ -66,6 +66,25 @@ enum ChatSupervisorRouter {
         return !skipPrefixes.contains(where: { slug.hasPrefix($0) })
     }
 
+    private static func knownSiteURL(for norm: String) -> String? {
+        let portals: [(keywords: [String], url: String)] = [
+            (["هواوي", "اب جاليري", "آب جاليري", "appgallery", "huawei"],
+             "https://developer.huawei.com/consumer/en/service/josp/agc/index.html"),
+            (["google play", "play console", "بلاي كونسول", "جوجل بلاي"],
+             "https://play.google.com/console"),
+            (["app store connect", "اب ستور كونكت", "آب ستور كونكت", "testflight", "تيست فلايت"],
+             "https://appstoreconnect.apple.com"),
+            (["galaxy store", "سامسونج ستور", "جالاكسي ستور", "samsung seller"],
+             "https://seller.samsungapps.com"),
+        ]
+        for entry in portals {
+            if entry.keywords.contains(where: { containsTerm(norm, $0) }) {
+                return entry.url
+            }
+        }
+        return nil
+    }
+
     static func classifyLocally(
         message: String,
         recentMessages: [String] = [],
@@ -73,8 +92,10 @@ enum ChatSupervisorRouter {
     ) -> ChatRouteDecision {
         let raw = message.trimmingCharacters(in: .whitespacesAndNewlines)
         let norm = normalize(raw)
-        let extractedURL = extractFirstURL(raw)
-        let repoSlug = hasRepoSlug(raw, extractedURL: extractedURL)
+        let explicitURL = extractFirstURL(raw)
+        let knownPortalURL = explicitURL == nil ? knownSiteURL(for: norm) : nil
+        let extractedURL = explicitURL ?? knownPortalURL
+        let repoSlug = hasRepoSlug(raw, extractedURL: explicitURL)
         let contextTail = normalize(recentMessages.suffix(3).map { String($0.prefix(200)) }.joined(separator: " "))
         let userPool = recentUserMessages ?? recentMessages
 
@@ -89,12 +110,14 @@ enum ChatSupervisorRouter {
             "what is", "what are", "explain", "how does", "why does", "difference between", "hello", "hi ", "hey "
         ]
         let actionVerbs = [
-            "ابني", "انشئ", "اعمل", "اعمللي", "اصنع", "سوي", "صمم", "طور", "نفذ", "عدل", "عدلي", "حدث", "غير", "ضيف", "اضف",
-            "ارفع", "نزل", "حمل", "كلون", "استنسخ", "انسخ المستودع", "افحص", "راجع", "اصلح", "صلح", "صحح",
-            "اكتب", "ولد", "انتج", "اعرض", "افتح", "ادخل", "تصفح", "عبي", "املا", "ابحث", "اجمع", "طلع",
-            "استخرج", "قارن", "لخص", "شغل", "حلل", "اختبر", "جهز", "ساعدني في بناء", "عاوز اعمل", "عاوز ابني",
-            "عايز اعمل", "عايز ابني", "محتاج اعمل", "محتاج ابني", "build", "create", "scaffold", "make ",
-            "develop", "implement", "edit", "modify", "patch", "fix", "debug", "refactor", "clone", "push",
+            "ابني", "انشئ", "اعمل", "اعمللي", "اعمله", "اعملها", "اعملي", "اصنع", "سوي", "صمم", "طور",
+            "نفذ", "نفذه", "نفذها", "عدل", "عدلي", "حدث", "غير", "ضيف", "اضف", "حول", "حوله", "حولها",
+            "خليه", "خليها", "ارفع", "ارفعلي", "نزل", "حمل", "كلون", "استنسخ", "انسخ المستودع", "افحص",
+            "راجع", "اصلح", "صلح", "صحح", "اكتب", "ولد", "انتج", "اعرض", "افتح", "ادخل", "تصفح", "عبي",
+            "املا", "ابحث", "اجمع", "طلع", "استخرج", "قارن", "لخص", "شغل", "حلل", "اختبر", "جهز", "ابدا",
+            "كمل", "ساعدني في بناء", "عاوز اعمل", "عاوز ابني", "عايز اعمل", "عايز ابني", "محتاج اعمل",
+            "محتاج ابني", "build", "create", "scaffold", "make ", "make it", "do it", "develop",
+            "implement", "edit", "modify", "patch", "fix", "debug", "refactor", "clone", "push",
             "commit", "deploy", "open ", "navigate", "browse", "fill ", "submit", "scrape", "fetch",
             "generate", "render", "produce", "write script", "audit", "review", "test ", "run ", "check ",
             "analyze", "inspect", "search", "research", "compare"
@@ -149,6 +172,24 @@ enum ChatSupervisorRouter {
             )
         }
 
+        let followupRefs = [
+            "اعمله", "اعملها", "اعملي ده", "اعمل ده", "اعمل دي", "نفذه", "نفذها", "حوله", "حولها",
+            "خليه", "خليها", "ابداه", "ابداها", "ابدا", "كمله", "كملها", "يلا", "تمام نفذ", "اوكي",
+            "do it", "make it", "run it", "go ahead", "start it"
+        ]
+        var effectiveGoal = raw
+        var scoreNorm = norm
+        if !userPool.isEmpty && norm.count <= 50 && hasAction && hasAny(norm, followupRefs) {
+            if let prior = userPool.reversed().first(where: { cand in
+                let trimmed = cand.trimmingCharacters(in: .whitespacesAndNewlines)
+                let nc = normalize(trimmed)
+                return nc.count > 12 && !hasAny(nc, executeNowPhrases)
+            }) {
+                effectiveGoal = String("\(prior) — \(raw)".prefix(1200))
+                scoreNorm = normalize(effectiveGoal)
+            }
+        }
+
         struct Candidate {
             let score: Double
             let category: String
@@ -172,8 +213,8 @@ enum ChatSupervisorRouter {
             reasonAR: String,
             baseBoost: Double = 0.0
         ) {
-            let hits = keywords.filter { containsTerm(norm, $0) }.count
-            let strongHits = strongKeywords.filter { containsTerm(norm, $0) }.count
+            let hits = keywords.filter { containsTerm(scoreNorm, $0) }.count
+            let strongHits = strongKeywords.filter { containsTerm(scoreNorm, $0) }.count
             let ctxHit = !contextTail.isEmpty && strongKeywords.contains { containsTerm(contextTail, $0) }
             if hits == 0 && strongHits == 0 && baseBoost <= 0.0 { return }
             var score = baseBoost + Double(strongHits) * 0.34 + Double(hits) * 0.16 + (hasAction ? 0.18 : 0.0) + (ctxHit ? 0.06 : 0.0)
@@ -208,39 +249,49 @@ enum ChatSupervisorRouter {
         )
 
         let lowerURL = extractedURL?.lowercased() ?? ""
-        let browserBoost = (extractedURL != nil && hasAction && !lowerURL.contains("github.com") && !lowerURL.contains("youtube.com") && !lowerURL.contains("youtu.be")) ? 0.40 : 0.0
+        let browserBoost: Double = {
+            if knownPortalURL != nil && hasAction { return 0.56 }
+            if explicitURL != nil && hasAction && !lowerURL.contains("github.com") && !lowerURL.contains("youtube.com") && !lowerURL.contains("youtu.be") {
+                return 0.40
+            }
+            return 0.0
+        }()
         scoreDomain(
             category: "browser_automation",
-            keywords: ["موقع", "صفحة", "ويب", "website", "webpage", "url", "link", "دخول", "اعدادات", "لوحة تحكم"],
-            strongKeywords: ["متصفح", "browser", "عبي", "املا", "نموذج", "form", "ادخل الموقع", "افتح موقع", "تصفح", "اعدادات الصفحة", "fill form", "navigate", "click"],
+            keywords: ["موقع", "صفحة", "ويب", "website", "webpage", "url", "link", "دخول", "اعدادات", "لوحة تحكم", "هواوي", "appgallery", "play console"],
+            strongKeywords: ["متصفح", "browser", "عبي", "املا", "نموذج", "form", "ادخل الموقع", "ادخل علي موقع", "افتح موقع", "تصفح", "اعدادات الصفحة", "fill form", "navigate", "click", "ارفع علي", "ارفعلي"],
             primary: "browser_agent",
             agents: ["browser_agent", "research_agent"],
             tools: ["fetch_url", "browser_edit"],
             action: "browser_task",
-            reasonAR: "تم رصد مهمة تصفح أو تعبئة/تعديل على موقع ويب — يُفضّل تشغيل وكيل المتصفح المعزول مع مراجعة الإجراءات.",
+            reasonAR: knownPortalURL != nil
+                ? "تم رصد بوابة نشر تطبيقات معروفة — سيتم فتحها في المتصفح المُراقَب مع مسودات النشر وحفظ الجلسة."
+                : "تم رصد مهمة تصفح أو تعبئة/تعديل على موقع ويب — يُفضّل تشغيل وكيل المتصفح المعزول مع مراجعة الإجراءات.",
             baseBoost: browserBoost
         )
 
         var videoAgents = ["script_writer", "scene_planner", "character_designer", "video_director", "qa_agent"]
-        if hasAny(norm, ["صوت", "تعليق", "ترجمه", "audio", "voice", "dub", "subtitle", "srt"]) {
+        if hasAny(scoreNorm, ["صوت", "تعليق", "ترجمه", "audio", "voice", "dub", "subtitle", "srt"]) {
             videoAgents.insert("audio_production_agent", at: max(0, videoAgents.count - 1))
         }
-        if hasAny(norm, ["توليد", "انيميشن", "render", "wan", "cogvideo", "animatediff", "diffusers", "video_generation"]) {
+        if hasAny(scoreNorm, ["توليد", "انيميشن", "render", "wan", "cogvideo", "animatediff", "diffusers", "video_generation"]) {
             videoAgents.insert("video_generation_agent", at: max(0, videoAgents.count - 1))
         }
-        if hasAny(norm, ["مونتاج", "تجميع", "دمج", "ffmpeg", "timeline", "edit video"]) {
+        if hasAny(scoreNorm, ["مونتاج", "تجميع", "دمج", "ffmpeg", "timeline", "edit video"]) {
             videoAgents.insert("video_editor", at: max(0, videoAgents.count - 1))
         }
-        let directVideoMake = hasAny(norm, ["فيديو", "مقطع", "فيلم", "video", "clip", "reel", "ريلز", "شورتس", "انيميشن"])
+        let directVideoMake = hasAny(scoreNorm, ["فيديو", "مقطع", "فيلم", "قصه", "ماذا لو", "what-if", "what if", "3d", "video", "clip", "reel", "ريلز", "شورتس", "انيميشن"])
+        let whatIfBoost: Double = (hasAny(scoreNorm, ["ماذا لو", "what-if", "what if"]) && !strongQuestionOnly) ? 0.25 : 0.0
         scoreDomain(
             category: "video_3d_production",
             keywords: ["فيديو", "فيلم", "مقطع", "مشهد", "مشاهد", "سكريبت", "قصه", "شخصيات", "كاميرا", "video", "film", "clip", "scene", "script", "storyboard", "animation", "3d", "2.5d", "render"],
-            strongKeywords: ["فيديو 3d", "اعمل فيديو", "طلع فيديو", "اصنع فيديو", "ولد فيديو", "فيلم", "سكريبت", "2.5d", "استوديو الفيديو", "مشاهد", "مونتاج", "تعليق صوتي", "wan 2.1", "cogvideo", "animatediff", "diffusers", "ffmpeg", "make video", "generate video", "create video"],
+            strongKeywords: ["فيديو 3d", "اعمل فيديو", "طلع فيديو", "اصنع فيديو", "ولد فيديو", "فيلم", "سكريبت", "2.5d", "استوديو الفيديو", "مشاهد", "مونتاج", "تعليق صوتي", "ماذا لو", "what-if", "what if", "wan 2.1", "cogvideo", "animatediff", "diffusers", "ffmpeg", "make video", "generate video", "create video"],
             primary: "video_director",
             agents: videoAgents,
             tools: ["generate_video_25d", "write_file", "read_file", "run_command"],
-            action: (directVideoMake && hasAction) ? "video_studio" : "agent_run",
-            reasonAR: "تم رصد طلب إنتاج فيديو — تم تجهيز الربط المباشر مع استوديو الفيديو (AI) وتمرير وصفك تلقائيًا."
+            action: (directVideoMake && (hasAction || whatIfBoost > 0)) ? "video_studio" : "agent_run",
+            reasonAR: "تم رصد طلب إنتاج فيديو — تم تجهيز الربط المباشر مع استوديو الفيديو (AI) وتمرير وصفك تلقائيًا.",
+            baseBoost: whatIfBoost
         )
 
         let ytBoost = (lowerURL.contains("youtube.com") || lowerURL.contains("youtu.be")) ? 0.45 : 0.0
@@ -304,7 +355,7 @@ enum ChatSupervisorRouter {
                 suggestedMode: "single",
                 suggestedAction: "chat",
                 extractedURL: extractedURL,
-                refinedGoal: raw,
+                refinedGoal: effectiveGoal,
                 classifierSource: "local_heuristic"
             )
         }
@@ -332,7 +383,7 @@ enum ChatSupervisorRouter {
             suggestedMode: "orchestrator",
             suggestedAction: top.action,
             extractedURL: extractedURL,
-            refinedGoal: raw,
+            refinedGoal: effectiveGoal,
             classifierSource: "local_heuristic"
         )
     }
@@ -352,7 +403,7 @@ enum ChatSupervisorRouter {
             recentUserMessages: userOnly
         )
         guard let api else { return local }
-        let payloadMsgs = recentMessages.suffix(4).map { ["role": $0.role, "content": String($0.content.prefix(300))] }
+        let payloadMsgs = recentMessages.suffix(6).map { ["role": $0.role, "content": String($0.content.prefix(450))] }
         if let remote = try? await api.routeChatMessage(
             message: message,
             recentMessages: payloadMsgs,

@@ -137,11 +137,44 @@ final class BrowserProfileStore: ObservableObject {
         await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
     }
 
+    private let hostProfilesKey = "colabdeck.browser.hostProfiles"
+
+    var defaultWorkProfileID: UUID? {
+        profiles.first(where: { $0.id == UUID(uuidString: "11111111-1111-4111-8111-111111111101") })?.id ?? profiles.first?.id
+    }
+
+    func preferredProfileID(forHost host: String?) -> UUID? {
+        guard let clean = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !clean.isEmpty,
+              let map = UserDefaults.standard.dictionary(forKey: hostProfilesKey) as? [String: String],
+              let raw = map[clean],
+              let id = UUID(uuidString: raw),
+              profiles.contains(where: { $0.id == id }) else {
+            return nil
+        }
+        return id
+    }
+
+    func rememberProfile(_ profileID: UUID?, forHost host: String?) {
+        guard let clean = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !clean.isEmpty else { return }
+        var map = (UserDefaults.standard.dictionary(forKey: hostProfilesKey) as? [String: String]) ?? [:]
+        if let profileID {
+            map[clean] = profileID.uuidString
+        } else {
+            map.removeValue(forKey: clean)
+        }
+        UserDefaults.standard.set(map, forKey: hostProfilesKey)
+    }
+
     func deleteProfile(_ id: UUID) async {
         try? await WKWebsiteDataStore.remove(forIdentifier: id)
         profiles.removeAll { $0.id == id }
         for idx in tasks.indices where tasks[idx].profileID == id {
             tasks[idx].profileID = nil
+        }
+        if var map = UserDefaults.standard.dictionary(forKey: hostProfilesKey) as? [String: String] {
+            let deadKeys = map.filter { $0.value == id.uuidString }.map(\.key)
+            for k in deadKeys { map.removeValue(forKey: k) }
+            UserDefaults.standard.set(map, forKey: hostProfilesKey)
         }
         saveProfiles()
         saveTasks()

@@ -57,6 +57,8 @@ struct AppFactoryGitHubSheet: View {
     @State private var designGeminiModel = ""
     @State private var designImage: Data?
     @State private var designSpec: ScreenshotDesignSpec?
+    @State private var appIconResult: AppIconResult?
+    @State private var localVisionModelNote: String?
     @State private var showDesignImporter = false
     @State private var storeMetadata = StoreMetadataDraft()
     @State private var includeStoreScreenshot = false
@@ -825,6 +827,25 @@ struct AppFactoryGitHubSheet: View {
             }
             Button("تحليل الصورة باستخدام Gemini") { Task { await analyzeScreenshot() } }
                 .disabled(isWorking || designImage == nil || !GeminiClient.valid(designGeminiModel))
+            Button("تحليل الصورة محليًا (Ollama Vision)") { Task { await analyzeScreenshotLocal() } }
+                .disabled(isWorking || designImage == nil || factoryAPI == nil)
+            if let localVisionModelNote {
+                Text(localVisionModelNote).font(.caption).foregroundStyle(.secondary)
+            }
+            Button("توليد وتثبيت أيقونة التطبيق (1024×1024)") { Task { await generateIcon() } }
+                .disabled(isWorking || factoryAPI == nil || subdir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if let iconRes = appIconResult {
+                HStack(spacing: 10) {
+                    if let raw = Data(base64Encoded: iconRes.icon_b64), let ui = UIImage(data: raw) {
+                        Image(uiImage: ui)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 44, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    Text(iconRes.summary).font(.caption)
+                }
+            }
             Text("استخدم صورة تملك تصميمها؛ الضغط يرسلها إلى Google وفق حصة مفتاحك الحالي.")
                 .font(.caption)
             if let designSpec {
@@ -902,6 +923,34 @@ struct AppFactoryGitHubSheet: View {
         } catch { errorMessage = error.localizedDescription }
     }
 
+    private func analyzeScreenshotLocal() async {
+        guard let image = designImage, let api = factoryAPI else { return }
+        isWorking = true
+        errorMessage = nil
+        designSpec = nil
+        localVisionModelNote = nil
+        defer { isWorking = false }
+        do {
+            let res = try await api.analyzeScreenshotLocal(imageData: image, appName: appName)
+            designSpec = res.design
+            localVisionModelNote = "تم التحليل محليًا بواسطة: \(res.model)"
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func generateIcon() async {
+        guard let api = factoryAPI else { return }
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            appIconResult = try await api.generateAppIcon(
+                subdir: subdir.trimmingCharacters(in: .whitespacesAndNewlines),
+                appName: appName.trimmingCharacters(in: .whitespacesAndNewlines),
+                accentColor: accentColor.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        } catch { errorMessage = error.localizedDescription }
+    }
+
     private func draftStoreMetadata() async {
         isWorking = true
         errorMessage = nil
@@ -921,6 +970,17 @@ struct AppFactoryGitHubSheet: View {
         do {
             storeResult = try await api.prepareStoreKit(subdir: subdir, appName: appName,
                 metadata: storeMetadata, screenshot: includeStoreScreenshot ? designImage : nil)
+            let defaults = UserDefaults.standard
+            defaults.set(appName, forKey: "colabdeck.storeDraft.appName")
+            let shortAR = storeMetadata.description_ar.trimmingCharacters(in: .whitespacesAndNewlines)
+            defaults.set(String(shortAR.prefix(80)), forKey: "colabdeck.storeDraft.shortAR")
+            defaults.set(storeMetadata.description_ar, forKey: "colabdeck.storeDraft.descAR")
+            defaults.set(storeMetadata.description_en, forKey: "colabdeck.storeDraft.descEN")
+            let kw = [storeMetadata.keywords_ar, storeMetadata.keywords_en]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ", ")
+            defaults.set(kw, forKey: "colabdeck.storeDraft.keywords")
         } catch { errorMessage = error.localizedDescription }
     }
 

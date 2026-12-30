@@ -366,15 +366,26 @@ def get_run_status(out_dir: Path, film_name: str) -> Dict[str, Any]:
     clean = validate_film_name(film_name)
     mpath = out_dir / MANIFEST_FILENAME
     final_path = out_dir / "final_video.mp4"
+    status_path = out_dir / "run_status.json"
     if not mpath.is_file():
         return {"film_name": clean, "state": "not_found", "ready": False}
     manifest = json.loads(mpath.read_text(encoding="utf-8"))
     total = len(manifest.get("chapters", []))
     done = sum(1 for c in manifest.get("chapters", []) if c.get("status") == "completed")
     ready = final_path.is_file() and not final_path.is_symlink() and final_path.stat().st_size > 0
-    return {
+    persisted: Dict[str, Any] = {}
+    if status_path.is_file() and not status_path.is_symlink():
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                persisted = loaded
+        except Exception:
+            pass
+    default_state = "completed" if ready else ("rendering" if done > 0 else "planned")
+    state = "completed" if ready else str(persisted.get("state") or default_state)
+    result: Dict[str, Any] = {
         "film_name": clean,
-        "state": "completed" if ready else ("rendering" if done > 0 else "planned"),
+        "state": state,
         "ready": ready,
         "total_chapters": total,
         "completed_chapters": done,
@@ -385,6 +396,11 @@ def get_run_status(out_dir: Path, film_name: str) -> Dict[str, Any]:
         "download_path": f"/api/whatif/download/{clean}" if ready else None,
         "size_bytes": final_path.stat().st_size if ready else 0,
     }
+    if persisted.get("current_chapter") is not None:
+        result["current_chapter"] = persisted.get("current_chapter")
+    if persisted.get("error"):
+        result["error"] = str(persisted.get("error"))[:500]
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1073,4 +1089,330 @@ def format_youtube_timestamps(manifest: Dict[str, Any], titles: Optional[List[st
         return ""
     entries[0] = (0.0, entries[0][1])
     return "\n".join(f"{_fmt_yt_time(t, include_hours=use_hours)} {label}" for t, label in entries)
+
+
+# ---------------------------------------------------------------------------
+# Safe what-if-kit installation & GPU / 720p @ 27fps configuration patcher
+# ---------------------------------------------------------------------------
+
+KIT_GPU_MARKER = "# COLABDECK_GPU_CONFIG"
+
+
+def _is_zip_symlink(info: Any) -> bool:
+    import stat
+
+    mode = (int(getattr(info, "external_attr", 0)) >> 16) & 0o170000
+    return mode == stat.S_IFLNK
+
+
+def _validate_zip_member_relpath(raw_name: str) -> Optional[Tuple[str, ...]]:
+    if not raw_name or "\x00" in raw_name:
+        raise ValueError("Archive contains an invalid member name.")
+    normalized = raw_name.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:/", normalized):
+        raise ValueError(f"Archive contains an absolute path: {raw_name}")
+    parts = [p for p in normalized.split("/") if p]
+    if not parts:
+        return None
+    if any(p in (".", "..") for p in parts):
+        raise ValueError(f"Archive contains unsafe path traversal: {raw_name}")
+    return tuple(parts)
+
+
+def install_whatif_kit_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    max_files: int = 2000,
+    max_total_bytes: int = 250_000_000,
+    max_zip_bytes: int = 120_000_000,
+) -> Dict[str, Any]:
+    import shutil
+    import zipfile
+
+    if zip_path.is_symlink() or not zip_path.is_file():
+        raise ValueError("Kit archive must be a regular non-symlink file.")
+    if zip_path.stat().st_size > max_zip_bytes:
+        raise ValueError("Kit archive exceeds maximum allowed size.")
+
+    dest_root = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > max_files:
+            raise ValueError(f"Archive contains too many entries ({len(infos)} > {max_files}).")
+
+        validated: List[Tuple[zipfile.ZipInfo, Tuple[str, ...]]] = []
+        declared_total = 0
+        for info in infos:
+            if _is_zip_symlink(info):
+                raise ValueError(f"Archive contains forbidden symlink: {info.filename}")
+            parts = _validate_zip_member_relpath(info.filename)
+            if not parts:
+                continue
+            declared_total += max(0, int(info.file_size))
+            if declared_total > max_total_bytes:
+                raise ValueError("Archive uncompressed size exceeds allowed limit.")
+            if not info.is_dir():
+                validated.append((info, parts))
+
+        if not validated:
+            raise ValueError("Archive contains no extractable files.")
+
+        first_segments = {p[0] for _, p in validated}
+        strip_prefix = len(first_segments) == 1 and all(len(p) >= 2 for _, p in validated)
+
+        if dest_dir.is_symlink():
+            raise ValueError("Destination directory must not be a symlink.")
+        if dest_root.exists():
+            shutil.rmtree(dest_root)
+        dest_root.mkdir(parents=True, exist_ok=True)
+
+        written_bytes = 0
+        extracted_files = 0
+        try:
+            for info, parts in validated:
+                rel_parts = parts[1:] if strip_prefix else parts
+                target = (dest_root.joinpath(*rel_parts)).resolve()
+                try:
+                    target.relative_to(dest_root)
+                except ValueError as exc:
+                    raise ValueError(f"Archive member escapes target directory: {info.filename}") from exc
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target.open("wb") as out:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        written_bytes += len(chunk)
+                        if written_bytes > max_total_bytes:
+                            raise ValueError("Archive extracted payload exceeds allowed limit.")
+                        out.write(chunk)
+                extracted_files += 1
+        except Exception:
+            shutil.rmtree(dest_root, ignore_errors=True)
+            raise
+
+    return {
+        "installed_dir": str(dest_root),
+        "files_extracted": extracted_files,
+        "bytes_extracted": written_bytes,
+    }
+
+
+def _safe_kit_file(kit_root: Path, rel_path: str) -> Optional[Path]:
+    candidate = kit_root / rel_path
+    if candidate.is_symlink() or not candidate.is_file():
+        return None
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(kit_root.resolve())
+    except ValueError as exc:
+        raise ValueError(f"Unsafe kit file path: {rel_path}") from exc
+    return resolved
+
+
+def patch_whatif_kit_config(
+    kit_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    prefer_gpu: bool = True,
+) -> Dict[str, Any]:
+    if kit_dir.is_symlink() or not kit_dir.is_dir():
+        raise ValueError("what-if-kit is not installed yet. Upload/extract the kit zip first.")
+
+    w = max(320, min(3840, int(width)))
+    h = max(240, min(2160, int(height)))
+    f = max(12, min(60, int(fps)))
+    patched: List[str] = []
+
+    kit_py = _safe_kit_file(kit_dir, "tools/kit.py")
+    if kit_py is not None:
+        text = kit_py.read_text(encoding="utf-8")
+        new_text = re.sub(r"(?m)^(FPS\s*=\s*)\d+", rf"\g<1>{f}", text)
+        if new_text != text:
+            kit_py.write_text(new_text, encoding="utf-8")
+            patched.append("tools/kit.py")
+
+    core_js = _safe_kit_file(kit_dir, "engine/core.js")
+    if core_js is not None:
+        text = core_js.read_text(encoding="utf-8")
+        new_text = re.sub(
+            r"(export\s+const\s+W\s*=\s*)\d+(\s*,\s*H\s*=\s*)\d+(\s*,\s*FPS\s*=\s*)\d+",
+            rf"\g<1>{w}\g<2>{h}\g<3>{f}",
+            text,
+        )
+        if new_text != text:
+            core_js.write_text(new_text, encoding="utf-8")
+            patched.append("engine/core.js")
+
+    render_py = _safe_kit_file(kit_dir, "tools/render.py")
+    if render_py is not None:
+        text = render_py.read_text(encoding="utf-8")
+        if KIT_GPU_MARKER not in text:
+            flags_json = json.dumps(chromium_gpu_flag_sets(prefer_gpu=prefer_gpu))
+            snippet = (
+                f"\n{KIT_GPU_MARKER}\n"
+                f"COLABDECK_WIDTH = {w}\n"
+                f"COLABDECK_HEIGHT = {h}\n"
+                f"COLABDECK_FPS = {f}\n"
+                f"COLABDECK_CHROMIUM_FLAG_SETS = {flags_json}\n"
+                "COLABDECK_NVENC_ENCODER_ARGS = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '19', '-bf', '0']\n"
+            )
+            render_py.write_text(text.rstrip() + "\n" + snippet, encoding="utf-8")
+            patched.append("tools/render.py")
+
+    status = get_whatif_kit_status(kit_dir)
+    status["patched_files"] = patched
+    return status
+
+
+def get_whatif_kit_status(kit_dir: Path) -> Dict[str, Any]:
+    if kit_dir.is_symlink() or not kit_dir.is_dir():
+        return {
+            "installed": False,
+            "width": None,
+            "height": None,
+            "fps": None,
+            "gpu_configured": False,
+            "files": [],
+            "message": "what-if-kit is not installed yet.",
+        }
+
+    found_files: List[str] = []
+    width: Optional[int] = None
+    height: Optional[int] = None
+    fps: Optional[int] = None
+    gpu_configured = False
+
+    kit_py = _safe_kit_file(kit_dir, "tools/kit.py")
+    if kit_py is not None:
+        found_files.append("tools/kit.py")
+        m = re.search(r"(?m)^FPS\s*=\s*(\d+)", kit_py.read_text(encoding="utf-8"))
+        if m:
+            fps = int(m.group(1))
+
+    core_js = _safe_kit_file(kit_dir, "engine/core.js")
+    if core_js is not None:
+        found_files.append("engine/core.js")
+        m = re.search(r"export\s+const\s+W\s*=\s*(\d+)\s*,\s*H\s*=\s*(\d+)\s*,\s*FPS\s*=\s*(\d+)", core_js.read_text(encoding="utf-8"))
+        if m:
+            width, height, fps = int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+    render_py = _safe_kit_file(kit_dir, "tools/render.py")
+    if render_py is not None:
+        found_files.append("tools/render.py")
+        gpu_configured = KIT_GPU_MARKER in render_py.read_text(encoding="utf-8")
+
+    return {
+        "installed": bool(found_files),
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "gpu_configured": gpu_configured,
+        "files": found_files,
+        "message": "Ready." if found_files else "what-if-kit directory is incomplete.",
+    }
+
+
+def _write_run_status(out_dir: Path, payload: Dict[str, Any]) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / "run_status.json.tmp"
+    target = out_dir / "run_status.json"
+    data = dict(payload)
+    data["updated_at"] = time.time()
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(target)
+
+
+def _default_chapter_runner(
+    chapter: Dict[str, Any],
+    output_path: Path,
+    manifest: Dict[str, Any],
+    kit_dir: Path,
+) -> None:
+    render_script = _safe_kit_file(kit_dir, "tools/render.py")
+    if render_script is None:
+        raise ValueError("what-if-kit/tools/render.py is missing.")
+    import sys
+
+    cmd = [
+        sys.executable,
+        str(render_script),
+        "--out", str(output_path),
+        "--start", str(chapter["start_sec"]),
+        "--end", str(chapter["end_sec"]),
+        "--width", str(manifest.get("width", DEFAULT_WIDTH)),
+        "--height", str(manifest.get("height", DEFAULT_HEIGHT)),
+        "--fps", str(manifest.get("fps", DEFAULT_FPS)),
+    ]
+    proc = subprocess.run(cmd, cwd=str(kit_dir), capture_output=True, text=True, timeout=1800, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:360]
+        raise RuntimeError(f"Chapter {chapter['index']} render failed: {err}")
+    if not output_path.is_file() or output_path.stat().st_size <= 0:
+        raise RuntimeError(f"Chapter {chapter['index']} produced no output file.")
+
+
+def run_chapter_render_pipeline(
+    out_dir: Path,
+    manifest: Dict[str, Any],
+    kit_dir: Path,
+    master_audio: Optional[Path] = None,
+    ffmpeg_bin: str = "ffmpeg",
+    chapter_runner: Optional[Any] = None,
+    merger: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Render all pending chapters sequentially, resume safely, and auto-merge into final_video.mp4."""
+    if chapter_runner is None and _safe_kit_file(kit_dir, "tools/render.py") is None:
+        raise ValueError("what-if-kit is not installed yet. Configure/upload the kit zip first.")
+
+    film_name = validate_film_name(str(manifest.get("film_name", "whatif_story")))
+    runner = chapter_runner or _default_chapter_runner
+    merge_fn = merger or merge_chapters_to_final
+    total = len(manifest.get("chapters", []))
+
+    try:
+        for ch in pending_chapters(manifest):
+            idx = int(ch["index"])
+            done_so_far = sum(1 for c in manifest.get("chapters", []) if c.get("status") == "completed")
+            _write_run_status(out_dir, {
+                "film_name": film_name,
+                "state": "rendering",
+                "current_chapter": idx,
+                "completed_chapters": done_so_far,
+                "total_chapters": total,
+            })
+            out_path = out_dir / str(ch["filename"])
+            runner(ch, out_path, manifest, kit_dir)
+            mark_chapter_status(out_dir, manifest, idx, "completed")
+
+        _write_run_status(out_dir, {
+            "film_name": film_name,
+            "state": "merging",
+            "current_chapter": None,
+            "completed_chapters": total,
+            "total_chapters": total,
+        })
+        merge_result = merge_fn(out_dir, manifest, master_audio, ffmpeg_bin)
+        _write_run_status(out_dir, {
+            "film_name": film_name,
+            "state": "completed",
+            "current_chapter": None,
+            "completed_chapters": total,
+            "total_chapters": total,
+            "download_path": f"/api/whatif/download/{film_name}",
+            "size_bytes": merge_result.get("size_bytes", 0),
+        })
+        return get_run_status(out_dir, film_name)
+    except Exception as exc:
+        done_now = sum(1 for c in manifest.get("chapters", []) if c.get("status") == "completed")
+        _write_run_status(out_dir, {
+            "film_name": film_name,
+            "state": "failed",
+            "completed_chapters": done_now,
+            "total_chapters": total,
+            "error": str(exc)[:400],
+        })
+        raise
+
 

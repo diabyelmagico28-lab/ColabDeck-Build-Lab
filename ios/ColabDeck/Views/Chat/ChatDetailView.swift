@@ -124,6 +124,24 @@ struct ChatDetailView: View {
     @State private var developmentGoal = ""
     @State private var nextInstruction = ""
     @State private var startingDevelopment = false
+    @State private var showInlineVideoStudio = false
+    @State private var showInlineWhatIfStudio = false
+    @State private var inlineWhatIfScript = ""
+    @State private var showInlineAppFactory = false
+    @State private var inlineVideoActive = false
+    @State private var inlineVideoTitle = ""
+    @State private var inlineVideoStage = ""
+    @State private var inlineVideoProgress: Double = 0
+    @State private var inlineVideoFileURL: URL?
+    @State private var inlineVideoError: String?
+    @State private var inlineVideoIsWhatIf = false
+    @State private var inlineVideoTask: Task<Void, Never>?
+    @State private var inlineVideoLastPrompt = ""
+    @State private var inlineVideoLastFilmName: String?
+    @State private var inlineVideoLastWasFilm = false
+    @State private var inlineVideoVoiceProfile = "ar_male_narrator"
+    @State private var inlineVideoSteps = 20
+    @State private var inlineVideoHD = false
     private var developmentModel: String {
         conversation.geminiModel.map { "gemini:" + $0 } ?? conversation.modelID
     }
@@ -185,12 +203,17 @@ struct ChatDetailView: View {
                 Button { voice.notice = nil } label: { Label(notice, systemImage: "xmark.circle").font(.footnote) }
             }
             supervisorStatusCard
+            inlineVideoCard
             attachmentPanel
             composer
                 .onChange(of: inputText) { _, _ in stageDraft() }
                 .onChange(of: attachedImageData) { _, _ in stageDraft() }
                 .onChange(of: phase) { _, p in if p != .active { checkpoint(); flushDraft() }; if p == .background { voice.stopAll() } }
-                .onDisappear { voice.stopAll(); checkpoint(); flushDraft(); supervisorPollTask?.cancel(); supervisorPollTask = nil }
+                .onDisappear {
+                    voice.stopAll(); checkpoint(); flushDraft()
+                    supervisorPollTask?.cancel(); supervisorPollTask = nil
+                    inlineVideoTask?.cancel(); inlineVideoTask = nil
+                }
                 .onChange(of: pickedPhotoItem) { _, newItem in loadPhoto(newItem) }
         }
     }
@@ -224,6 +247,53 @@ struct ChatDetailView: View {
             .sheet(isPresented: $showPluginsSheet) {
                 MemoryAndPluginsSheet(initialTab: .plugins, projectID: conversation.projectID?.uuidString)
                     .environmentObject(session)
+            }
+            .sheet(isPresented: $showInlineWhatIfStudio, onDismiss: { inlineWhatIfScript = "" }) {
+                WhatIfStudioSheet(initialScript: inlineWhatIfScript)
+                    .environmentObject(session)
+            }
+            .sheet(isPresented: $showInlineVideoStudio) {
+                VideoStudioView()
+                    .environmentObject(session)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        HStack {
+                            Spacer()
+                            Button("إغلاق") { showInlineVideoStudio = false }
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        }
+                        .background(.bar)
+                    }
+            }
+            .sheet(isPresented: $showInlineAppFactory) {
+                AppFactoryGitHubSheet { goal, subdir, agents, tools in
+                    showInlineAppFactory = false
+                    let decision = ChatRouteDecision(
+                        shouldDelegate: true,
+                        confidence: 1.0,
+                        intentCategory: "app_factory_ios_apk",
+                        reasonAR: "تشغيل مهمة مصنع التطبيقات داخل الشات.",
+                        primaryAgent: "coding_agent",
+                        primaryAgentName: "مهندس البرمجة",
+                        selectedAgents: agents,
+                        recommendedTools: tools,
+                        suggestedMode: "orchestrator",
+                        suggestedAction: "agent_run",
+                        extractedURL: nil,
+                        refinedGoal: subdir.map { "[\($0)] \(goal)" } ?? goal,
+                        classifierSource: "in_chat_factory"
+                    )
+                    let effectiveModel = conversation.geminiModel.map { "gemini:" + $0 } ?? conversation.modelID
+                    if let node = session.client(for: .agent, preferredModel: effectiveModel) {
+                        Task { @MainActor in
+                            await startInlineSupervisorRun(decision: decision, prompt: goal, model: effectiveModel, api: node.client, nodeName: node.nodeName)
+                        }
+                    } else {
+                        session.statusBanner = "وصّل خادم GPU لتشغيل مهمة مصنع التطبيقات."
+                    }
+                }
+                .environmentObject(session)
             }
     }
 
@@ -1539,7 +1609,7 @@ struct ChatDetailView: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.mini)
                         } else if decision.suggestedAction == "video_studio" {
-                            Button("إرسال لاستوديو الفيديو (AI)") {
+                            Button("توليد الفيديو هنا") {
                                 let text = supervisorPromptText.isEmpty ? decision.refinedGoal : supervisorPromptText
                                 sendDraftToVideoStudio(text: text, filmMode: text.count > 180 || text.contains("فيلم") || text.contains("مشاهد"))
                             }
@@ -1547,7 +1617,8 @@ struct ChatDetailView: View {
                             .controlSize(.mini)
                             Button("كفيلم 3D") {
                                 let text = supervisorPromptText.isEmpty ? decision.refinedGoal : supervisorPromptText
-                                sendDraftToVideoStudio(text: text, filmMode: true)
+                                inlineWhatIfScript = text
+                                showInlineWhatIfStudio = true
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
@@ -1567,9 +1638,24 @@ struct ChatDetailView: View {
                                 .controlSize(.mini)
                             } else {
                                 Button("تشغيل الفريق") {
-                                    handoffSupervisorToWorkspace(decision: decision, autoStart: true)
+                                    let effectiveModel = conversation.geminiModel.map { "gemini:" + $0 } ?? conversation.modelID
+                                    if let node = session.client(for: .agent, preferredModel: effectiveModel) {
+                                        let prompt = supervisorPromptText.isEmpty ? decision.refinedGoal : supervisorPromptText
+                                        Task { @MainActor in
+                                            await startInlineSupervisorRun(decision: decision, prompt: prompt, model: effectiveModel, api: node.client, nodeName: node.nodeName)
+                                        }
+                                    } else {
+                                        handoffSupervisorToWorkspace(decision: decision, autoStart: true)
+                                    }
                                 }
                                 .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            }
+                            if decision.intentCategory == "app_factory_ios_apk" {
+                                Button("مصنع التطبيقات") {
+                                    showInlineAppFactory = true
+                                }
+                                .buttonStyle(.bordered)
                                 .controlSize(.mini)
                             }
                         }
@@ -1662,7 +1748,10 @@ struct ChatDetailView: View {
             session.statusBanner = "علّق المهمة ثم استكملها لإضافة التوجيه."
             return
         }
-        let recent = sortedMessages.suffix(4).map { (role: $0.role, content: $0.content) }
+        if handleInlineVideoControl(prompt: prompt) {
+            return
+        }
+        let recent = sortedMessages.suffix(8).map { (role: $0.role, content: $0.content) }
         let routedForHint = session.routedClient(for: .agent, preferredModel: conversation.modelID) ?? session.client
         let decision = await ChatSupervisorRouter.route(
             message: prompt,
@@ -1700,15 +1789,368 @@ struct ChatDetailView: View {
                 return
             }
         }
-        // Honest handling when offline or routing to Video Studio / Browser / GPU:
-        // NEVER fall back to fake-execution chat promises when user asked to execute!
+        // Auto-execute mode: launch directly over/inside the main chat without tab switching.
+        if decision.suggestedAction == "browser_task" {
+            let text = decision.refinedGoal.isEmpty ? prompt : decision.refinedGoal
+            webTaskGoal = text
+            webTaskInitialURL = decision.extractedURL
+            webTask = true
+            return
+        }
+        if decision.suggestedAction == "gpu_dashboard" {
+            showGPUDashboardSheet = true
+            return
+        }
         if decision.suggestedAction == "video_studio" {
             let text = decision.refinedGoal.isEmpty ? prompt : decision.refinedGoal
-            let wantsFilm = text.count > 180 || text.contains("فيلم") || text.contains("مشاهد")
+            let lower = text.lowercased()
+            let wantsWhatIf = lower.contains("what-if") || lower.contains("what if") || text.contains("ماذا لو")
+                || text.contains("فصول") || text.contains("سيناريو")
+            let wantsFilm = wantsWhatIf || text.count > 180 || text.contains("فيلم") || text.contains("مشاهد") || lower.contains("3d")
             session.videoDraft = SessionManager.VideoDraft(prompt: text, targetFilmMode: wantsFilm, preferredModelID: "wan21-1.3b")
-            session.statusBanner = "تم تجهيز وصف الفيديو — اضغط «إرسال لاستوديو الفيديو (AI)»."
-        } else if decision.suggestedAction == "agent_run" && session.connectedNodeCount == 0 {
+            startInlineVideoJob(prompt: text, wantsWhatIf: wantsWhatIf, wantsFilm: wantsFilm)
+            return
+        }
+        if decision.suggestedAction == "agent_run" && session.connectedNodeCount == 0 {
             session.statusBanner = "لا يوجد خادم GPU متصل لتنفيذ الأدوات الآن. وصّل الجلسة من تبويب الجلسة."
+        }
+    }
+
+    @ViewBuilder
+    private var inlineVideoCard: some View {
+        if inlineVideoActive || inlineVideoFileURL != nil || inlineVideoError != nil || (!inlineVideoStage.isEmpty && inlineVideoIsWhatIf) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: inlineVideoFileURL != nil ? "checkmark.circle.fill" : (inlineVideoError != nil ? "exclamationmark.triangle.fill" : "film.stack"))
+                        .foregroundStyle(inlineVideoFileURL != nil ? .green : (inlineVideoError != nil ? .red : .cyan))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(inlineVideoTitle.isEmpty ? "توليد الفيديو داخل الشات" : inlineVideoTitle)
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                        Text(inlineVideoError ?? inlineVideoStage)
+                            .font(.caption2)
+                            .foregroundStyle(inlineVideoError != nil ? Color.red : Color.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button {
+                        inlineVideoTask?.cancel()
+                        inlineVideoTask = nil
+                        inlineVideoActive = false
+                        inlineVideoFileURL = nil
+                        inlineVideoError = nil
+                        inlineVideoStage = ""
+                        inlineVideoIsWhatIf = false
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("إغلاق بطاقة الفيديو")
+                }
+
+                if inlineVideoActive && !inlineVideoIsWhatIf {
+                    ProgressView(value: min(max(inlineVideoProgress, 4), 100), total: 100)
+                        .tint(.cyan)
+                }
+
+                if let url = inlineVideoFileURL, url.pathExtension.lowercased() == "mp4" {
+                    VideoPlayerCard(
+                        title: inlineVideoTitle.isEmpty ? "فيديو الشات" : inlineVideoTitle,
+                        subtitle: inlineVideoStage,
+                        fileURL: url
+                    )
+                    .frame(maxHeight: 220)
+                }
+
+                HStack(spacing: 8) {
+                    if let url = inlineVideoFileURL {
+                        ShareLink(item: url) {
+                            Label("حفظ / مشاركة", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                    if inlineVideoIsWhatIf {
+                        Button("فتح تفاصيل What-If") {
+                            showInlineWhatIfStudio = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    } else if inlineVideoFileURL != nil || inlineVideoError != nil {
+                        Button("فتح الاستوديو") {
+                            showInlineVideoStudio = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+            .padding(10)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.cyan.opacity(0.35)))
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+        }
+    }
+
+    private func handleInlineVideoControl(prompt: String) -> Bool {
+        let norm = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !norm.isEmpty, norm.count <= 48 else { return false }
+        let hasContext = inlineVideoActive || !inlineVideoLastPrompt.isEmpty || inlineVideoLastFilmName != nil
+        guard hasContext else { return false }
+
+        let stopWords = ["وقف الفيديو", "وقّف الفيديو", "الغي الفيديو", "ألغي الفيديو", "الغيه", "ألغيه", "stop video", "cancel video", "وقف الرندر"]
+        if stopWords.contains(where: { norm.contains($0) }) || (inlineVideoActive && (norm == "وقف" || norm == "وقّف" || norm == "الغي" || norm == "cancel" || norm == "stop")) {
+            inlineVideoTask?.cancel()
+            inlineVideoTask = nil
+            inlineVideoActive = false
+            inlineVideoError = nil
+            inlineVideoStage = "تم إيقاف مهمة الفيديو."
+            appendAssistantNote("تم إيقاف مهمة الفيديو الحالية.")
+            return true
+        }
+
+        if let filmName = inlineVideoLastFilmName,
+           (norm.contains("رندر") || norm.contains("ابدأ الرندر") || norm.contains("ابدا الرندر") || norm == "render") {
+            startWhatIfExecutePoll(filmName: filmName)
+            return true
+        }
+
+        guard !inlineVideoLastPrompt.isEmpty else { return false }
+
+        if norm.contains("اسرع") || norm.contains("أسرع") || norm.contains("faster") {
+            inlineVideoSteps = 12
+            inlineVideoHD = false
+            startInlineVideoJob(prompt: inlineVideoLastPrompt, wantsWhatIf: inlineVideoIsWhatIf, wantsFilm: inlineVideoLastWasFilm)
+            return true
+        }
+        if norm.contains("hd") || norm.contains("جودة اعلى") || norm.contains("جوده اعلي") || norm.contains("اعلى جودة") {
+            inlineVideoSteps = 28
+            inlineVideoHD = true
+            startInlineVideoJob(prompt: inlineVideoLastPrompt, wantsWhatIf: inlineVideoIsWhatIf, wantsFilm: inlineVideoLastWasFilm)
+            return true
+        }
+        if norm.contains("غير الصوت") || norm.contains("غيّر الصوت") || norm.contains("صوت تاني") || norm.contains("صوت بنت") || norm.contains("حماسي") || norm.contains("هادئ") {
+            if norm.contains("بنت") || norm.contains("انثى") || norm.contains("أنثى") {
+                inlineVideoVoiceProfile = "ar_female_narrator"
+            } else if norm.contains("حماسي") {
+                inlineVideoVoiceProfile = "ar_energetic"
+            } else if norm.contains("هادئ") {
+                inlineVideoVoiceProfile = "ar_calm"
+            } else {
+                let cycle = ["ar_male_narrator", "ar_female_narrator", "ar_energetic", "ar_calm"]
+                let idx = cycle.firstIndex(of: inlineVideoVoiceProfile) ?? 0
+                inlineVideoVoiceProfile = cycle[(idx + 1) % cycle.count]
+            }
+            startInlineVideoJob(prompt: inlineVideoLastPrompt, wantsWhatIf: inlineVideoIsWhatIf, wantsFilm: inlineVideoLastWasFilm)
+            return true
+        }
+        if norm.contains("اعمله تاني") || norm.contains("عيده") || norm.contains("واحد تاني") || norm.contains("retry video") {
+            startInlineVideoJob(prompt: inlineVideoLastPrompt, wantsWhatIf: inlineVideoIsWhatIf, wantsFilm: inlineVideoLastWasFilm)
+            return true
+        }
+        return false
+    }
+
+    private func appendAssistantNote(_ text: String) {
+        guard !conversation.isDeleted else { return }
+        let msg = ChatMessageItem(role: "assistant", content: text)
+        modelContext.insert(msg)
+        msg.conversation = conversation
+        conversation.updatedAt = Date()
+        do { try modelContext.save() } catch { session.statusBanner = "تعذّر حفظ رسالة الحالة." }
+        cachedExportText = buildMarkdownExportText()
+    }
+
+    private func persistInlineVideo(from sourceURL: URL, title: String, prompt: String, engine: String, preferredExt: String, durationSec: Double) -> URL {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let videosDir = docs.appendingPathComponent("Videos", isDirectory: true)
+        try? fm.createDirectory(at: videosDir, withIntermediateDirectories: true)
+        let ext = preferredExt.isEmpty ? "mp4" : preferredExt
+        let fileName = "chat_\(UUID().uuidString.prefix(12)).\(ext)"
+        let dest = videosDir.appendingPathComponent(fileName)
+        if sourceURL.standardizedFileURL != dest.standardizedFileURL {
+            try? fm.removeItem(at: dest)
+            try? fm.copyItem(at: sourceURL, to: dest)
+        }
+        let finalURL = fm.fileExists(atPath: dest.path) ? dest : sourceURL
+        let savedItem = SavedVideoItem(
+            title: title.isEmpty ? "فيديو الشات" : title,
+            prompt: prompt,
+            engine: engine,
+            motion: "in_chat",
+            localFileName: finalURL.lastPathComponent,
+            durationSec: max(1.0, durationSec)
+        )
+        modelContext.insert(savedItem)
+        do { try modelContext.save() } catch { session.statusBanner = "تم تنزيل الفيديو لكن تعذّر حفظه في المكتبة." }
+        return finalURL
+    }
+
+    private func startWhatIfExecutePoll(filmName: String) {
+        let chosenClient = session.client(for: .video, preferredModel: "wan21-1.3b")?.client ?? session.client
+        guard let api = chosenClient else {
+            inlineVideoError = "لا يوجد خادم GPU متصل لبدء الرندر."
+            return
+        }
+        inlineVideoTask?.cancel()
+        inlineVideoActive = true
+        inlineVideoError = nil
+        inlineVideoIsWhatIf = true
+        inlineVideoStage = "جاري بدء رندر الفصول تلقائيًا..."
+        inlineVideoTask = Task { @MainActor in
+            do {
+                var st = try await api.executeWhatIfRun(filmName: filmName)
+                while st.state != "completed" && st.state != "failed" {
+                    try Task.checkCancellation()
+                    let done = st.completed_chapters ?? 0
+                    let total = max(1, st.total_chapters ?? 1)
+                    inlineVideoProgress = (Double(done) / Double(total)) * 90.0
+                    inlineVideoStage = st.state == "merging"
+                        ? "جاري دمج الفصول تلقائيًا..."
+                        : "جاري رندر الفصل \(st.current_chapter ?? (done + 1)) من \(total)..."
+                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                    st = try await api.fetchWhatIfStatus(filmName: filmName)
+                }
+                guard st.ready else {
+                    inlineVideoActive = false
+                    inlineVideoError = st.error ?? "تعذّر إكمال رندر What-If."
+                    return
+                }
+                inlineVideoStage = "جاري تنزيل الفيديو النهائي..."
+                inlineVideoProgress = 95
+                let data = try await api.downloadWhatIfVideo(filmName: filmName)
+                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("\(filmName).mp4")
+                try data.write(to: tmp, options: .atomic)
+                let saved = persistInlineVideo(from: tmp, title: inlineVideoTitle, prompt: inlineVideoLastPrompt, engine: "whatif_kit", preferredExt: "mp4", durationSec: st.total_duration_sec ?? 60.0)
+                inlineVideoFileURL = saved
+                inlineVideoProgress = 100
+                inlineVideoStage = "الفيديو الكامل جاهز وحُفظ في مكتبة الفيديوهات."
+                inlineVideoActive = false
+                appendAssistantNote("🎬 جاهز: تم رندر ودمج وحفظ فيديو **\(inlineVideoTitle)** داخل مكتبة الفيديوهات.")
+            } catch is CancellationError {
+                inlineVideoActive = false
+            } catch {
+                inlineVideoActive = false
+                inlineVideoError = error.localizedDescription
+            }
+        }
+    }
+
+    private func startInlineVideoJob(prompt: String, wantsWhatIf: Bool, wantsFilm: Bool) {
+        let chosenClient = session.client(for: .video, preferredModel: "wan21-1.3b")?.client ?? session.client
+        guard let api = chosenClient else {
+            inlineVideoTask?.cancel()
+            inlineVideoActive = false
+            inlineVideoFileURL = nil
+            inlineVideoIsWhatIf = wantsWhatIf
+            inlineVideoTitle = "توليد الفيديو"
+            inlineVideoStage = ""
+            inlineVideoError = "لا يوجد خادم GPU متصل لتوليد الفيديو الآن — وصّل الجلسة ثم أعد الطلب."
+            return
+        }
+        inlineVideoTask?.cancel()
+        inlineVideoFileURL = nil
+        inlineVideoError = nil
+        inlineVideoIsWhatIf = wantsWhatIf
+        inlineVideoLastPrompt = prompt
+        inlineVideoLastWasFilm = wantsFilm
+        inlineVideoTitle = String(prompt.prefix(48))
+        inlineVideoProgress = 5
+        inlineVideoActive = true
+        inlineVideoStage = wantsWhatIf ? "جاري تقسيم النص وتجهيز الفصول تلقائيًا..." : "جاري بدء توليد الفيديو على الخادم..."
+        if wantsWhatIf { inlineWhatIfScript = prompt }
+
+        inlineVideoTask = Task { @MainActor in
+            do {
+                if wantsWhatIf {
+                    let safeName = "chat_whatif_\(Int(Date().timeIntervalSince1970))"
+                    inlineVideoLastFilmName = safeName
+                    let res = try await api.startWhatIfRun(
+                        filmName: safeName,
+                        scriptText: prompt,
+                        width: 1280,
+                        height: 720,
+                        fps: 27,
+                        targetChapterSec: 75.0,
+                        voiceProfile: inlineVideoVoiceProfile,
+                        preferGPU: true
+                    )
+                    let kit = try? await api.fetchWhatIfKitStatus()
+                    if kit?.installed == true {
+                        inlineVideoStage = "تم تجهيز \(res.status.total_chapters) فصول — جاري بدء الرندر التلقائي..."
+                        startWhatIfExecutePoll(filmName: safeName)
+                        return
+                    }
+                    inlineVideoActive = false
+                    inlineVideoProgress = 100
+                    inlineVideoStage = "تم تجهيز \(res.status.total_chapters) فصول / \(res.status.total_shots) لقطة (NVENC: \(res.has_nvenc == true ? "متاح" : "CPU")). ارفع what-if-kit من التفاصيل لبدء الرندر."
+                    appendAssistantNote("🎬 تم تجهيز خطة **\(res.status.total_chapters)** فصول و**\(res.status.total_shots)** لقطة (\(inlineVideoVoiceProfile)). ارفع `what-if-kit` ثم قلّي «ابدأ الرندر».")
+                    return
+                }
+
+                var job: VideoJobResponse
+                let engineLabel: String
+                if wantsFilm {
+                    engineLabel = "long3d_geometry"
+                    job = try await api.startFilm(script: prompt, minutes: 1, hd: inlineVideoHD, engine: "geometry")
+                } else {
+                    engineLabel = "wan21-1.3b"
+                    job = try await api.startVideoGeneration(
+                        modelID: "wan21-1.3b",
+                        prompt: prompt,
+                        stylePreset: .cinematic25d,
+                        numFrames: 25,
+                        width: inlineVideoHD ? 720 : 512,
+                        height: inlineVideoHD ? 480 : 320,
+                        steps: inlineVideoSteps
+                    )
+                }
+
+                var retries = 0
+                while job.status != "completed" && job.status != "failed" && job.status != "cancelled" {
+                    try Task.checkCancellation()
+                    inlineVideoStage = job.stage.isEmpty ? "جاري المعالجة..." : job.stage
+                    inlineVideoProgress = Double(job.progress)
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    do {
+                        job = try await api.pollJob(jobID: job.jobID)
+                        retries = 0
+                    } catch {
+                        retries += 1
+                        if retries >= 5 { throw error }
+                    }
+                }
+                guard job.status == "completed", let mediaURL = job.mediaURL else {
+                    inlineVideoActive = false
+                    inlineVideoError = job.error ?? "تعذّر إكمال توليد الفيديو."
+                    return
+                }
+                inlineVideoStage = "جاري تنزيل الفيديو إلى الآيفون..."
+                inlineVideoProgress = 92
+                let ext = (job.mimeType ?? "").contains("gif") ? "gif" : "mp4"
+                let fileName = "chat_\(job.mediaID ?? job.jobID).\(ext)"
+                let downloaded = try await api.downloadMedia(mediaPath: mediaURL, fileName: fileName)
+                let saved = persistInlineVideo(
+                    from: downloaded,
+                    title: inlineVideoTitle,
+                    prompt: prompt,
+                    engine: engineLabel,
+                    preferredExt: ext,
+                    durationSec: wantsFilm ? 60.0 : 3.0
+                )
+                inlineVideoFileURL = saved
+                inlineVideoProgress = 100
+                inlineVideoStage = "الفيديو جاهز وحُفظ في مكتبة الفيديوهات."
+                inlineVideoActive = false
+                appendAssistantNote("🎬 جاهز: تم توليد وحفظ فيديو **\(inlineVideoTitle)** داخل الشات ومكتبة الفيديوهات.")
+            } catch is CancellationError {
+                inlineVideoActive = false
+            } catch {
+                inlineVideoActive = false
+                inlineVideoError = error.localizedDescription
+            }
         }
     }
 
@@ -1722,7 +2164,7 @@ struct ChatDetailView: View {
             targetFilmMode: filmMode,
             preferredModelID: "wan21-1.3b"
         )
-        selectedTab = 2
+        startInlineVideoJob(prompt: chosen, wantsWhatIf: false, wantsFilm: filmMode)
     }
 
     private func startInlineSupervisorRun(

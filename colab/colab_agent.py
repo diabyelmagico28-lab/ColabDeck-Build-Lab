@@ -2961,9 +2961,22 @@ def _github_api_request(
         or "\\" in path
         or "\r" in path
         or "\n" in path
+        or "\0" in path
     ):
         raise ValueError("Invalid GitHub API path.")
-    url = f"https://api.github.com{path}"
+    parsed_in = urllib.parse.urlsplit(path)
+    if parsed_in.scheme or parsed_in.netloc or parsed_in.fragment:
+        raise ValueError("Invalid GitHub API path.")
+    decoded_path = urllib.parse.unquote(parsed_in.path)
+    if (
+        "\\" in decoded_path
+        or "\0" in decoded_path
+        or "\r" in decoded_path
+        or "\n" in decoded_path
+        or any(seg in (".", "..") for seg in decoded_path.split("/"))
+    ):
+        raise ValueError("Invalid GitHub API path.")
+    url = urllib.parse.urlunsplit(("https", "api.github.com", parsed_in.path, parsed_in.query, ""))
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.netloc != "api.github.com":
         raise ValueError("Invalid GitHub API URL.")
@@ -5617,13 +5630,26 @@ def _classify_chat_intent(
     norm = _normalize_router_text(raw)
 
     url_match = re.search(r"https?://[^\s<>\"'\)\]]+", raw)
-    extracted_url = url_match.group(0).rstrip(".,;:") if url_match else None
+    explicit_url = url_match.group(0).rstrip(".,;:") if url_match else None
+    portal_url: Optional[str] = None
+    if not explicit_url:
+        portals = (
+            (("هواوي", "اب جاليري", "appgallery", "huawei"), "https://developer.huawei.com/consumer/en/service/josp/agc/index.html"),
+            (("google play", "play console", "بلاي كونسول", "جوجل بلاي"), "https://play.google.com/console"),
+            (("app store connect", "اب ستور كونكت", "testflight", "تيست فلايت"), "https://appstoreconnect.apple.com"),
+            (("galaxy store", "سامسونج ستور", "جالاكسي ستور", "samsung seller"), "https://seller.samsungapps.com"),
+        )
+        for kws, target_url in portals:
+            if any(_normalize_router_text(k) in norm for k in kws):
+                portal_url = target_url
+                break
+    extracted_url = explicit_url or portal_url
     repo_match = re.search(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\b", raw)
-    has_repo_slug = bool(repo_match and not extracted_url and "/" in repo_match.group(1) and not re.match(r"^(ios|android|src|api|app|colab)/", repo_match.group(1).lower()))
+    has_repo_slug = bool(repo_match and not explicit_url and "/" in repo_match.group(1) and not re.match(r"^(ios|android|src|api|app|colab)/", repo_match.group(1).lower()))
 
     context_tail = ""
     if recent_messages:
-        tail_parts = [str(m.get("content", ""))[:200] for m in recent_messages[-3:] if isinstance(m, dict)]
+        tail_parts = [str(m.get("content", ""))[:240] for m in recent_messages[-4:] if isinstance(m, dict)]
         context_tail = _normalize_router_text(" ".join(tail_parts))
 
     def _has_any(text: str, terms: Tuple[str, ...]) -> bool:
@@ -5646,12 +5672,14 @@ def _classify_chat_intent(
         "what is", "what are", "explain", "how does", "why does", "difference between", "hello", "hi ", "hey ",
     )
     action_verbs = (
-        "ابني", "انشئ", "اعمل", "اعمللي", "اصنع", "سوي", "صمم", "طور", "نفذ", "عدل", "عدلي", "حدث", "غير", "ضيف", "اضف",
-        "ارفع", "نزل", "حمل", "كلون", "استنسخ", "انسخ المستودع", "افحص", "راجع", "اصلح", "صلح", "صحح",
-        "اكتب", "ولد", "انتج", "اعرض", "افتح", "ادخل", "تصفح", "عبي", "املا", "ابحث", "اجمع", "طلع",
-        "استخرج", "قارن", "لخص", "شغل", "حلل", "اختبر", "جهز", "ساعدني في بناء", "عاوز اعمل", "عاوز ابني",
-        "عايز اعمل", "عايز ابني", "محتاج اعمل", "محتاج ابني", "build", "create", "scaffold", "make ",
-        "develop", "implement", "edit", "modify", "patch", "fix", "debug", "refactor", "clone", "push",
+        "ابني", "انشئ", "اعمل", "اعمللي", "اعمله", "اعملها", "اعملي", "اصنع", "سوي", "صمم", "طور",
+        "نفذ", "نفذه", "نفذها", "عدل", "عدلي", "حدث", "غير", "ضيف", "اضف", "حول", "حوله", "حولها",
+        "خليه", "خليها", "ارفع", "ارفعلي", "نزل", "حمل", "كلون", "استنسخ", "انسخ المستودع", "افحص",
+        "راجع", "اصلح", "صلح", "صحح", "اكتب", "ولد", "انتج", "اعرض", "افتح", "ادخل", "تصفح", "عبي",
+        "املا", "ابحث", "اجمع", "طلع", "استخرج", "قارن", "لخص", "شغل", "حلل", "اختبر", "جهز", "ابدا",
+        "كمل", "ساعدني في بناء", "عاوز اعمل", "عاوز ابني", "عايز اعمل", "عايز ابني", "محتاج اعمل",
+        "محتاج ابني", "build", "create", "scaffold", "make ", "make it", "do it", "develop",
+        "implement", "edit", "modify", "patch", "fix", "debug", "refactor", "clone", "push",
         "commit", "deploy", "open ", "navigate", "browse", "fill ", "submit", "scrape", "fetch",
         "generate", "render", "produce", "write script", "audit", "review", "test ", "run ", "check ",
         "analyze", "inspect", "search", "research", "compare",
@@ -5710,6 +5738,33 @@ def _classify_chat_intent(
             "classifier_source": "heuristic",
         }
 
+    # Resolve short contextual follow-ups (e.g. "يلا اعمله", "خليه 3D", "تمام نفذه") using prior topic.
+    followup_refs = (
+        "اعمله", "اعملها", "اعملي ده", "اعمل ده", "اعمل دي", "نفذه", "نفذها", "حوله", "حولها",
+        "خليه", "خليها", "ابداه", "ابداها", "ابدا", "كمله", "كملها", "يلا", "تمام نفذ", "اوكي",
+        "do it", "make it", "run it", "go ahead", "start it",
+    )
+    is_short_followup = (
+        bool(recent_messages)
+        and len(norm) <= 50
+        and has_action
+        and _has_any(norm, followup_refs)
+    )
+    effective_goal = raw
+    score_norm = norm
+    if is_short_followup:
+        prior_topic = ""
+        for m in reversed(recent_messages or []):
+            if isinstance(m, dict) and m.get("role") == "user":
+                cand = str(m.get("content", "")).strip()
+                ncand = _normalize_router_text(cand)
+                if len(ncand) > 12 and not _has_any(ncand, execute_now_phrases):
+                    prior_topic = cand
+                    break
+        if prior_topic:
+            effective_goal = f"{prior_topic} — {raw}"[:1200]
+            score_norm = _normalize_router_text(effective_goal)
+
     candidates: List[Tuple[float, str, str, str, List[str], List[str], str]] = []
 
     def _score_domain(
@@ -5723,8 +5778,8 @@ def _classify_chat_intent(
         reason_ar: str,
         base_boost: float = 0.0,
     ) -> None:
-        hits = sum(1 for k in keywords if _has_any(norm, (k,)))
-        strong_hits = sum(1 for k in strong_keywords if _has_any(norm, (k,)))
+        hits = sum(1 for k in keywords if _has_any(score_norm, (k,)))
+        strong_hits = sum(1 for k in strong_keywords if _has_any(score_norm, (k,)))
         ctx_hits = 1 if (context_tail and any(_has_any(context_tail, (k,)) for k in strong_keywords)) else 0
         if hits == 0 and strong_hits == 0 and base_boost <= 0.0:
             return
@@ -5757,9 +5812,14 @@ def _classify_chat_intent(
         base_boost=0.22 if has_repo_slug and has_action else 0.0,
     )
 
-    browser_strong = ("متصفح", "browser", "عبي", "املا", "نموذج", "form", "ادخل الموقع", "افتح موقع", "تصفح", "اعدادات الصفحة", "fill form", "navigate", "click")
-    browser_kw = ("موقع", "صفحة", "ويب", "website", "webpage", "url", "link", "دخول", "اعدادات", "لوحة تحكم")
-    browser_url_boost = 0.40 if (extracted_url and has_action and "github.com" not in (extracted_url or "").lower() and "youtube.com" not in (extracted_url or "").lower() and "youtu.be" not in (extracted_url or "").lower()) else 0.0
+    browser_strong = ("متصفح", "browser", "عبي", "املا", "نموذج", "form", "ادخل الموقع", "ادخل علي موقع", "افتح موقع", "تصفح", "اعدادات الصفحة", "fill form", "navigate", "click", "ارفع علي", "ارفعلي")
+    browser_kw = ("موقع", "صفحة", "ويب", "website", "webpage", "url", "link", "دخول", "اعدادات", "لوحة تحكم", "هواوي", "appgallery", "play console")
+    if portal_url and has_action:
+        browser_url_boost = 0.56
+    elif explicit_url and has_action and "github.com" not in (explicit_url or "").lower() and "youtube.com" not in (explicit_url or "").lower() and "youtu.be" not in (explicit_url or "").lower():
+        browser_url_boost = 0.40
+    else:
+        browser_url_boost = 0.0
     _score_domain(
         "browser_automation",
         browser_kw,
@@ -5768,27 +5828,29 @@ def _classify_chat_intent(
         ["browser_agent", "research_agent"],
         ["fetch_url", "browser_edit"],
         "browser_task",
-        "تم رصد مهمة تصفح أو تعبئة/تعديل على موقع ويب — يُفضّل تشغيل وكيل المتصفح المعزول مع مراجعة الإجراءات.",
+        "تم رصد مهمة تصفح أو بوابة نشر تطبيقات — سيتم فتح وكيل المتصفح المعزول مع مراجعة الإجراءات.",
         base_boost=browser_url_boost,
     )
 
     video_agents = ["script_writer", "scene_planner", "character_designer", "video_director", "qa_agent"]
-    if _has_any(norm, ("صوت", "تعليق", "ترجمه", "audio", "voice", "dub", "subtitle", "srt")):
+    if _has_any(score_norm, ("صوت", "تعليق", "ترجمه", "audio", "voice", "dub", "subtitle", "srt")):
         video_agents.insert(-1, "audio_production_agent")
-    if _has_any(norm, ("توليد", "انيميشن", "render", "wan", "cogvideo", "animatediff", "diffusers", "video_generation")):
+    if _has_any(score_norm, ("توليد", "انيميشن", "render", "wan", "cogvideo", "animatediff", "diffusers", "video_generation")):
         video_agents.insert(-1, "video_generation_agent")
-    if _has_any(norm, ("مونتاج", "تجميع", "دمج", "ffmpeg", "timeline", "edit video")):
+    if _has_any(score_norm, ("مونتاج", "تجميع", "دمج", "ffmpeg", "timeline", "edit video")):
         video_agents.insert(-1, "video_editor")
-    direct_video_make = _has_any(norm, ("فيديو", "مقطع", "فيلم", "video", "clip", "reel", "ريلز", "شورتس", "انيميشن"))
+    direct_video_make = _has_any(score_norm, ("فيديو", "مقطع", "فيلم", "قصه", "ماذا لو", "what-if", "what if", "3d", "video", "clip", "reel", "ريلز", "شورتس", "انيميشن"))
+    whatif_boost = 0.25 if _has_any(score_norm, ("ماذا لو", "what-if", "what if")) and not strong_question_only else 0.0
     _score_domain(
         "video_3d_production",
         ("فيديو", "فيلم", "مقطع", "مشهد", "مشاهد", "سكريبت", "قصه", "شخصيات", "كاميرا", "video", "film", "clip", "scene", "script", "storyboard", "animation", "3d", "2.5d", "render"),
-        ("فيديو 3d", "اعمل فيديو", "طلع فيديو", "اصنع فيديو", "ولد فيديو", "فيلم", "سكريبت", "2.5d", "استوديو الفيديو", "مشاهد", "مونتاج", "تعليق صوتي", "wan 2.1", "cogvideo", "animatediff", "diffusers", "ffmpeg", "make video", "generate video", "create video"),
+        ("فيديو 3d", "اعمل فيديو", "طلع فيديو", "اصنع فيديو", "ولد فيديو", "فيلم", "سكريبت", "2.5d", "استوديو الفيديو", "مشاهد", "مونتاج", "تعليق صوتي", "ماذا لو", "what-if", "what if", "wan 2.1", "cogvideo", "animatediff", "diffusers", "ffmpeg", "make video", "generate video", "create video"),
         "video_director",
         video_agents,
         ["generate_video_25d", "write_file", "read_file", "run_command"],
-        "video_studio" if (direct_video_make and has_action) else "agent_run",
+        "video_studio" if (direct_video_make and (has_action or whatif_boost > 0)) else "agent_run",
         "تم رصد طلب إنتاج فيديو — تم تجهيز الربط المباشر مع استوديو الفيديو (AI) وتمرير وصفك تلقائيًا.",
+        base_boost=whatif_boost,
     )
 
     yt_url_boost = 0.45 if extracted_url and ("youtube.com" in extracted_url.lower() or "youtu.be" in extracted_url.lower()) else 0.0
@@ -5863,7 +5925,7 @@ def _classify_chat_intent(
             "suggested_mode": "orchestrator",
             "suggested_action": suggested_action,
             "extracted_url": extracted_url,
-            "refined_goal": raw,
+            "refined_goal": effective_goal,
             "classifier_source": "heuristic",
         }
     else:
@@ -5880,7 +5942,7 @@ def _classify_chat_intent(
             "suggested_mode": "single",
             "suggested_action": "chat",
             "extracted_url": extracted_url,
-            "refined_goal": raw,
+            "refined_goal": effective_goal,
             "classifier_source": "heuristic",
         }
 
@@ -5888,12 +5950,26 @@ def _classify_chat_intent(
     if use_llm and model and not TEST_MODE and not model.startswith(("gemini:", "distributed:")) and float(result.get("confidence", 0)) < 0.85:
         try:
             agent_list = ", ".join(sorted(by_id.keys()))
+            history_lines: List[str] = []
+            for m in (recent_messages or [])[-6:]:
+                if isinstance(m, dict):
+                    role = str(m.get("role", "user")).strip()
+                    content = str(m.get("content", "")).strip()[:400]
+                    if content:
+                        history_lines.append(f"{role}: {content}")
+            history_blob = "\n".join(history_lines)
+            user_prompt = (
+                f"Recent conversation:\n{history_blob}\n\nLatest user message:\n{raw[:1200]}"
+                if history_blob
+                else f"Latest user message:\n{raw[:1500]}"
+            )
             sys_msg = (
-                "You are ColabDeck's chat supervisor router. Reply ONLY with a JSON object:\n"
+                "You are ColabDeck's context-aware chat supervisor router. Understand Egyptian Arabic, MSA, and English from conversation context (resolve pronouns like 'اعمله', 'خليه', 'نفذه', 'it', 'that'). "
+                "Reply ONLY with a JSON object:\n"
                 '{"should_delegate": bool, "intent_category": str, "primary_agent": str, '
                 '"selected_agents": [str], "suggested_action": "chat"|"agent_run"|"browser_task"|"video_studio"|"gpu_dashboard", '
-                '"confidence": 0.0-1.0, "reason_ar": str}\n'
-                f"Valid agent IDs: {agent_list}. Keep general Q&A as should_delegate=false."
+                '"confidence": 0.0-1.0, "reason_ar": str, "refined_goal": str}\n'
+                f"Valid agent IDs: {agent_list}. Put the full self-contained task goal (resolved from context) in refined_goal. Keep general Q&A or greetings as should_delegate=false."
             )
             resp = ollama_request_json(
                 "/api/chat",
@@ -5902,10 +5978,10 @@ def _classify_chat_intent(
                     "model": model,
                     "stream": False,
                     "format": "json",
-                    "options": {"temperature": 0.0, "num_predict": 220},
+                    "options": {"temperature": 0.0, "num_predict": 260},
                     "messages": [
                         {"role": "system", "content": sys_msg},
-                        {"role": "user", "content": raw[:1500]},
+                        {"role": "user", "content": user_prompt},
                     ],
                 },
                 timeout=6.0,
@@ -5928,6 +6004,7 @@ def _classify_chat_intent(
                             for t in by_id[aid].get("default_tools", []):
                                 if t not in merged_tools:
                                     merged_tools.append(t)
+                        llm_goal = str(parsed.get("refined_goal") or "").strip()[:1200]
                         result.update(
                             {
                                 "should_delegate": True,
@@ -5940,6 +6017,7 @@ def _classify_chat_intent(
                                 "recommended_tools": merged_tools,
                                 "suggested_mode": "orchestrator",
                                 "suggested_action": action,
+                                "refined_goal": llm_goal or effective_goal,
                                 "classifier_source": "ollama_llm",
                             }
                         )
@@ -6052,7 +6130,7 @@ def _extension(name, args):
                                                                    srprop="", srlimit=6, format="json"))
         if not _is_public_url(url):
             raise ValueError()
-        request = urllib.request.Request(url, headers={"User-Agent":"ColabDeck/3.3 (https://github.com/diabyelmagico28-lab/ColabDeck-Build-Lab)"})
+        request = urllib.request.Request(url, headers={"User-Agent":"ColabDeck/3.3 (https://github.com/diabyelmagico28-lab/ColabDeck)"})
         with urllib.request.build_opener(_SafeRedirectHandler(max_redirects=0)).open(request,timeout=12) as res:
             if not _is_public_url(res.geturl()) or urllib.parse.urlsplit(res.geturl()).hostname != lang+".wikipedia.org":
                 raise ValueError()
@@ -11133,10 +11211,12 @@ def _screen_png(raw: bytes) -> str:
 def github_screenshots(req: GitHubRunLogsRequest):
     if any(not GH_NAME_RE.fullmatch(v) or v in (".", "..") for v in (req.owner, req.repo)):
         raise HTTPException(422, "Invalid repository")
-    prefix = f"/repos/{req.owner}/{req.repo}/actions"
+    safe_owner = urllib.parse.quote(req.owner, safe="")
+    safe_repo = urllib.parse.quote(req.repo, safe="")
+    prefix = f"/repos/{safe_owner}/{safe_repo}/actions"
     result = []
     try:
-        code, listing = _github_api_request("GET", f"{prefix}/runs/{req.run_id}/artifacts?per_page=100",
+        code, listing = _github_api_request("GET", f"{prefix}/runs/{int(req.run_id)}/artifacts?per_page=100",
                                              req.github_token)
         if code != 200 or not isinstance(listing, dict):
             raise HTTPException(502, "تعذّر جلب ملفات التشغيل من GitHub.")
@@ -11148,6 +11228,8 @@ def github_screenshots(req: GitHubRunLogsRequest):
             if not artifact:
                 continue
             artifact_id = int(artifact["id"])
+            if artifact_id <= 0:
+                continue
             url = f"https://api.github.com{prefix}/artifacts/{artifact_id}/zip"
             request = urllib.request.Request(url, headers={"Authorization": f"Bearer {req.github_token}",
                                                            "Accept": "application/vnd.github+json"})
@@ -11336,10 +11418,12 @@ def _ui_test_result(raw: bytes, framework: str) -> Dict[str, Any]:
 def github_ui_tests(req: GitHubRunLogsRequest):
     if any(not GH_NAME_RE.fullmatch(v) or v in (".", "..") for v in (req.owner, req.repo)):
         raise HTTPException(422, "Invalid repository")
-    prefix = f"/repos/{req.owner}/{req.repo}/actions"
+    safe_owner = urllib.parse.quote(req.owner, safe="")
+    safe_repo = urllib.parse.quote(req.repo, safe="")
+    prefix = f"/repos/{safe_owner}/{safe_repo}/actions"
     results = []
     try:
-        status, listing = _github_api_request("GET", f"{prefix}/runs/{req.run_id}/artifacts?per_page=100",
+        status, listing = _github_api_request("GET", f"{prefix}/runs/{int(req.run_id)}/artifacts?per_page=100",
                                                req.github_token)
         if status != 200 or not isinstance(listing, dict):
             raise HTTPException(502, "تعذّر جلب نتائج الاختبارات.")
@@ -11349,7 +11433,10 @@ def github_ui_tests(req: GitHubRunLogsRequest):
                          if art.get("name") == f"colabdeck-ui-{framework}" and not art.get("expired")), None)
             if not item:
                 continue
-            url = f"https://api.github.com{prefix}/artifacts/{int(item['id'])}/zip"
+            artifact_id = int(item["id"])
+            if artifact_id <= 0:
+                continue
+            url = f"https://api.github.com{prefix}/artifacts/{artifact_id}/zip"
             request = urllib.request.Request(url, headers={"Authorization": f"Bearer {req.github_token}",
                                                            "Accept": "application/vnd.github+json"})
             with opener.open(request, timeout=25) as stream:
@@ -13974,6 +14061,121 @@ def whatif_validate_3d_endpoint(req: WhatIfRelPathRequest) -> Dict[str, Any]:
         return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class WhatIfKitConfigureRequest(BaseModel):
+    zip_relpath: Optional[str] = Field(default=None, max_length=240)
+    width: int = Field(default=1280, ge=320, le=3840)
+    height: int = Field(default=720, ge=240, le=2160)
+    fps: int = Field(default=27, ge=12, le=60)
+    prefer_gpu: bool = True
+
+
+@app.get("/api/whatif/kit/status", dependencies=[Depends(verify_token)])
+def whatif_kit_status_endpoint() -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        kit_dir = _safe_workspace_path("whatif_kit")
+        status = wc.get_whatif_kit_status(kit_dir)
+        status["has_nvenc"] = wc.detect_nvenc(shutil.which("ffmpeg") or "ffmpeg")
+        return status
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/kit/configure", dependencies=[Depends(verify_token)])
+def whatif_kit_configure_endpoint(req: WhatIfKitConfigureRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        kit_dir = _safe_workspace_path("whatif_kit")
+        install_info: Optional[Dict[str, Any]] = None
+        if req.zip_relpath:
+            zip_path = _safe_workspace_path(req.zip_relpath)
+            if zip_path.suffix.lower() != ".zip":
+                raise ValueError("zip_relpath must point to a .zip archive.")
+            install_info = wc.install_whatif_kit_zip(zip_path, kit_dir)
+        status = wc.patch_whatif_kit_config(
+            kit_dir=kit_dir,
+            width=req.width,
+            height=req.height,
+            fps=req.fps,
+            prefer_gpu=req.prefer_gpu,
+        )
+        status["has_nvenc"] = wc.detect_nvenc(shutil.which("ffmpeg") or "ffmpeg")
+        if install_info is not None:
+            status["install"] = install_info
+        return status
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(status_code=400, detail="Invalid zip archive.") from exc
+
+
+_WHATIF_ACTIVE_JOBS: Dict[str, threading.Thread] = {}
+
+
+class WhatIfExecuteRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    master_audio_relpath: Optional[str] = Field(default=None, max_length=240)
+
+
+@app.post("/api/whatif/execute", dependencies=[Depends(verify_token)])
+def whatif_execute_endpoint(req: WhatIfExecuteRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        clean = wc.validate_film_name(req.film_name)
+        out_dir = _whatif_out_dir(clean)
+        kit_dir = _safe_workspace_path("whatif_kit")
+        mpath = out_dir / wc.MANIFEST_FILENAME
+        if not mpath.is_file():
+            raise HTTPException(status_code=404, detail="Chapters manifest not found. Run /api/whatif/run first.")
+        if not (kit_dir / "tools" / "render.py").is_file():
+            raise HTTPException(status_code=400, detail="what-if-kit is not installed yet. Configure/upload the kit zip first.")
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        master_audio: Optional[Path] = None
+        if req.master_audio_relpath:
+            master_audio = _safe_workspace_path(req.master_audio_relpath)
+            if not master_audio.is_file():
+                raise ValueError("Master audio file not found inside workspace.")
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    with STATE.lock:
+        existing = _WHATIF_ACTIVE_JOBS.get(clean)
+        if existing is not None and existing.is_alive():
+            return wc.get_run_status(out_dir, clean)
+
+        wc._write_run_status(out_dir, {
+            "film_name": clean,
+            "state": "queued",
+            "completed_chapters": sum(1 for c in manifest.get("chapters", []) if c.get("status") == "completed"),
+            "total_chapters": len(manifest.get("chapters", [])),
+        })
+
+        def _worker() -> None:
+            try:
+                with GPU_LOCK:
+                    wc.run_chapter_render_pipeline(
+                        out_dir=out_dir,
+                        manifest=manifest,
+                        kit_dir=kit_dir,
+                        master_audio=master_audio,
+                        ffmpeg_bin=shutil.which("ffmpeg") or "ffmpeg",
+                    )
+            except Exception as exc:
+                AUDIT_LOG.warning("WhatIf render failed for %s: %s", clean, type(exc).__name__)
+            finally:
+                with STATE.lock:
+                    if _WHATIF_ACTIVE_JOBS.get(clean) is thread:
+                        _WHATIF_ACTIVE_JOBS.pop(clean, None)
+
+        thread = threading.Thread(target=_worker, name=f"whatif-{clean}", daemon=True)
+        _WHATIF_ACTIVE_JOBS[clean] = thread
+        thread.start()
+
+    return wc.get_run_status(out_dir, clean)
 
 
 if __name__ == "__main__":

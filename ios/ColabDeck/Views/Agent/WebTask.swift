@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 struct WebTask: View {
@@ -17,7 +18,30 @@ struct WebTask: View {
     @State private var allowCrossHost = false
     @State private var showProfilesSheet = false
     @State private var showTasksSheet = false
+    @State private var showMetadataSheet = false
     @State private var newProfileName = ""
+    @State private var completedCheckpoints: Set<String> = []
+
+    @AppStorage("colabdeck.storeDraft.appName") private var draftAppName = ""
+    @AppStorage("colabdeck.storeDraft.shortAR") private var draftShortAR = ""
+    @AppStorage("colabdeck.storeDraft.descAR") private var draftDescAR = ""
+    @AppStorage("colabdeck.storeDraft.descEN") private var draftDescEN = ""
+    @AppStorage("colabdeck.storeDraft.keywords") private var draftKeywords = ""
+    @AppStorage("colabdeck.storeDraft.releaseNotes") private var draftReleaseNotes = ""
+
+    private static let manualCheckpoints: [(id: String, label: String, icon: String)] = [
+        ("login", "دخول / 2FA", "person.badge.key.fill"),
+        ("captcha", "CAPTCHA", "shield.lefthalf.filled"),
+        ("file", "اختيار APK/AAB/IPA", "doc.badge.arrow.up.fill"),
+        ("submit", "إرسال نهائي", "paperplane.fill"),
+    ]
+
+    private static let knownStoreHosts: Set<String> = [
+        "developer.huawei.com",
+        "play.google.com",
+        "appstoreconnect.apple.com",
+        "seller.samsungapps.com",
+    ]
 
     @State private var address = ""
     @State private var prepared = false
@@ -109,6 +133,19 @@ struct WebTask: View {
                     }
                     .buttonStyle(.plain)
 
+                    Button { showMetadataSheet = true } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text.fill")
+                            Text("مسودات")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.cyan.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.cyan)
+                    }
+                    .buttonStyle(.plain)
+
                     Spacer()
 
                     Button { saveTaskCheckpoint(status: "paused") } label: {
@@ -156,6 +193,9 @@ struct WebTask: View {
                 ReviewWebView(page: page)
                     .id(page.profileStorageKey)
 
+                checkpointsBar
+                    .padding(.horizontal)
+
                 if !page.notice.isEmpty { Text(page.notice).font(.footnote).padding(.horizontal) }
                 panel.padding(.horizontal)
             }
@@ -177,12 +217,31 @@ struct WebTask: View {
                     address = link.absoluteString
                     goal = goal.replacingOccurrences(of: link.absoluteString, with: host)
                 }
+                if let host = URL(string: address)?.host?.lowercased() {
+                    if let remembered = store.preferredProfileID(forHost: host) {
+                        selectedProfileID = remembered
+                        page.configure(
+                            dataStore: store.dataStore(for: remembered),
+                            storageKey: store.storageKey(for: remembered),
+                            allowCrossHost: allowCrossHost
+                        )
+                    } else if Self.knownStoreHosts.contains(host), let workID = store.defaultWorkProfileID {
+                        selectedProfileID = workID
+                        store.rememberProfile(workID, forHost: host)
+                        page.configure(
+                            dataStore: store.dataStore(for: workID),
+                            storageKey: store.storageKey(for: workID),
+                            allowCrossHost: allowCrossHost
+                        )
+                    }
+                }
             }
             .onChange(of: page.revision) { _, _ in stop() }
             .onChange(of: phase) { _, p in if p != .active { stop() } }
             .onDisappear { stop() }
             .sheet(isPresented: $showProfilesSheet) { profilesSheet }
             .sheet(isPresented: $showTasksSheet) { savedTasksSheet }
+            .sheet(isPresented: $showMetadataSheet) { metadataDraftSheet }
             .sheet(isPresented: $reviewing) {
                 NavigationStack {
                     ScrollView {
@@ -369,6 +428,121 @@ struct WebTask: View {
         }
     }
 
+    // MARK: - Guided Manual Checkpoints
+
+    private var activeManualStopID: String? {
+        if page.restricted || page.notice.localizedCaseInsensitiveContains("captcha") {
+            return "captcha"
+        }
+        if page.notice.contains("دخول") || page.notice.localizedCaseInsensitiveContains("login") {
+            return "login"
+        }
+        if page.notice.contains("ملف") || page.notice.localizedCaseInsensitiveContains("upload") {
+            return "file"
+        }
+        return nil
+    }
+
+    private var checkpointsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Self.manualCheckpoints, id: \.id) { cp in
+                    let done = completedCheckpoints.contains(cp.id)
+                    let highlighted = activeManualStopID == cp.id && !done
+                    Button {
+                        if done { completedCheckpoints.remove(cp.id) }
+                        else { completedCheckpoints.insert(cp.id) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: done ? "checkmark.circle.fill" : cp.icon)
+                                .font(.caption2)
+                            Text(cp.label)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            done ? Color.green.opacity(0.18)
+                                : (highlighted ? Color.orange.opacity(0.22) : Color(.tertiarySystemGroupedBackground)),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(done ? .green : (highlighted ? .orange : .secondary))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: - Store Metadata Drafts Sheet
+
+    private var metadataDraftSheet: some View {
+        NavigationStack {
+            Form {
+                Section("بيانات التطبيق الجاهزة للنشر (محفوظة محليًا)") {
+                    metadataRow(title: "اسم التطبيق", text: $draftAppName, multiline: false)
+                    metadataRow(title: "الوصف القصير (عربي)", text: $draftShortAR, multiline: false)
+                    metadataRow(title: "الوصف الكامل (عربي)", text: $draftDescAR, multiline: true)
+                    metadataRow(title: "Description (EN)", text: $draftDescEN, multiline: true)
+                    metadataRow(title: "الكلمات المفتاحية", text: $draftKeywords, multiline: false)
+                    metadataRow(title: "ملاحظات الإصدار", text: $draftReleaseNotes, multiline: true)
+                }
+                Section {
+                    Button {
+                        let summaryParts: [String] = [
+                            draftAppName.isEmpty ? nil : "اسم التطبيق: \(draftAppName)",
+                            draftShortAR.isEmpty ? nil : "وصف قصير: \(draftShortAR)",
+                            draftKeywords.isEmpty ? nil : "كلمات مفتاحية: \(draftKeywords)",
+                        ].compactMap { $0 }
+                        if !summaryParts.isEmpty {
+                            goal = "املأ الحقول الآمنة الظاهرة بمسودات النشر التالية وتوقف قبل الإرسال النهائي:\n" + summaryParts.joined(separator: "\n")
+                            page.notice = "تم تجهيز مهمة التعبئة الآمنة — اضغط قراءة عناصر الصفحة للمراجعة."
+                        }
+                        showMetadataSheet = false
+                    } label: {
+                        Label("تجهيز تعبئة آمنة للحقول", systemImage: "wand.and.stars")
+                    }
+                    .disabled(draftAppName.isEmpty && draftShortAR.isEmpty && draftKeywords.isEmpty)
+                    Text("تبقى خطوات الدخول وCAPTCHA واختيار ملف APK/AAB/IPA والإرسال النهائي يدوية دائمًا لحمايتك.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("مسودات النشر")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("تم") { showMetadataSheet = false }
+                }
+            }
+        }
+    }
+
+    private func metadataRow(title: String, text: Binding<String>, multiline: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                Button("نسخ") {
+                    UIPasteboard.general.string = text.wrappedValue
+                    page.notice = "تم نسخ «\(title)»."
+                }
+                .font(.caption2.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(text.wrappedValue.isEmpty)
+            }
+            if multiline {
+                TextField(title, text: text, axis: .vertical)
+                    .lineLimit(2...5)
+            } else {
+                TextField(title, text: text)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
     // MARK: - Controls Panel
 
     @ViewBuilder private var panel: some View {
@@ -414,6 +588,8 @@ struct WebTask: View {
         stop()
         let prevURL = page.web.url
         selectedProfileID = profileID
+        let rememberHost = prevURL?.host ?? URL(string: address)?.host
+        store.rememberProfile(profileID, forHost: rememberHost)
         log = []
         lastVerificationNote = nil
         page.configure(

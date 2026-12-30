@@ -60,3 +60,17 @@ targets:
             /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes array" "$PLIST" 2>/dev/null || true
             /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes:0 string com.googleusercontent.apps.${YOUTUBE_CLIENT_PREFIX}" "$PLIST" 2>/dev/null || true
           fi
+  ColabDeckTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests/ColabDeckTests
+    dependencies:
+      - target: ColabDeck
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.colabdeck.buildlab.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/ColabDeck.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/ColabDeck"
+        BUNDLE_LOADER: "$(TEST_HOST)"

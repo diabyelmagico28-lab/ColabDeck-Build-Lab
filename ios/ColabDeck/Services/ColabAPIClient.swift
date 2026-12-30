@@ -1658,7 +1658,7 @@ extension ColabAPIClient {
         }
         let prefix = plan.build_branch ? "build/agent-" : "review/agent-"
         guard approvePush, approveBuild, approvePR == plan.create_pr, permitsDevelopmentToken, !githubToken.isEmpty,
-              plan.repository == "diabyelmagico28-lab/ColabDeck-Build-Lab",
+              plan.repository == "diabyelmagico28-lab/ColabDeck",
               id.range(of: "^agent_[a-f0-9]{10}$", options: .regularExpression) != nil,
               plan.branch == prefix + String(id.dropFirst("agent_".count)),
               !["main", "master"].contains(plan.source),
@@ -1687,7 +1687,7 @@ extension ColabAPIClient {
             let approve_push, approve_build: Bool
         }
         guard approvePush, approveBuild, permitsDevelopmentToken, !githubToken.isEmpty,
-              preview.repository == "diabyelmagico28-lab/ColabDeck-Build-Lab",
+              preview.repository == "diabyelmagico28-lab/ColabDeck",
               preview.branch == "build/agent-" + String(id.dropFirst("agent_".count)) else {
             throw URLError(.userAuthenticationRequired)
         }
@@ -1836,5 +1836,318 @@ extension ColabAPIClient {
         let (data, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: data)
         return try JSONDecoder().decode(StudioCapabilitiesResponse.self, from: data)
+    }
+
+    func analyzeScreenshotLocal(imageData: Data, model: String? = nil, appName: String = "") async throws -> LocalScreenshotAnalyzeResult {
+        struct Payload: Encodable {
+            let image_b64: String
+            let model: String?
+            let app_name: String
+        }
+        let body = try JSONEncoder().encode(Payload(
+            image_b64: imageData.base64EncodedString(),
+            model: model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? model : nil,
+            app_name: appName
+        ))
+        let req = try makeRequest(path: "/api/app/screenshot-design/analyze-local", method: "POST", body: body, timeoutInterval: 120)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(LocalScreenshotAnalyzeResult.self, from: data)
+    }
+
+    func generateAppIcon(subdir: String, appName: String, accentColor: String) async throws -> AppIconResult {
+        struct Payload: Encodable {
+            let subdir: String
+            let app_name: String
+            let accent_color: String
+        }
+        let body = try JSONEncoder().encode(Payload(subdir: subdir, app_name: appName, accent_color: accentColor))
+        let req = try makeRequest(path: "/api/app/icon", method: "POST", body: body, timeoutInterval: 45)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(AppIconResult.self, from: data)
+    }
+
+    func startWhatIfRun(
+        filmName: String,
+        scriptText: String,
+        width: Int = 1280,
+        height: Int = 720,
+        fps: Int = 27,
+        targetChapterSec: Double = 75.0,
+        voiceProfile: String = "ar_male_narrator",
+        preferGPU: Bool = true
+    ) async throws -> WhatIfAutoRunResult {
+        struct Payload: Encodable {
+            let film_name: String
+            let script_text: String
+            let width: Int
+            let height: Int
+            let fps: Int
+            let target_chapter_sec: Double
+            let voice_profile: String
+            let prefer_gpu: Bool
+        }
+        let body = try JSONEncoder().encode(Payload(
+            film_name: filmName, script_text: scriptText, width: width, height: height,
+            fps: fps, target_chapter_sec: targetChapterSec, voice_profile: voiceProfile, prefer_gpu: preferGPU
+        ))
+        let req = try makeRequest(path: "/api/whatif/run", method: "POST", body: body, timeoutInterval: 45)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfAutoRunResult.self, from: data)
+    }
+
+    func fetchWhatIfStatus(filmName: String) async throws -> WhatIfRunStatus {
+        let req = try makeRequest(path: "/api/whatif/status/\(encodePathSegment(filmName))", timeoutInterval: 20)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfRunStatus.self, from: data)
+    }
+
+    func executeWhatIfRun(filmName: String, masterAudioRelpath: String? = nil) async throws -> WhatIfRunStatus {
+        struct Payload: Encodable {
+            let film_name: String
+            let master_audio_relpath: String?
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, master_audio_relpath: masterAudioRelpath))
+        let req = try makeRequest(path: "/api/whatif/execute", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfRunStatus.self, from: data)
+    }
+
+    func mergeWhatIfChapters(filmName: String, masterAudioRelPath: String? = nil) async throws -> WhatIfMergeResult {
+        struct Payload: Encodable {
+            let film_name: String
+            let master_audio_relpath: String?
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, master_audio_relpath: masterAudioRelPath))
+        let req = try makeRequest(path: "/api/whatif/chapters/merge", method: "POST", body: body, timeoutInterval: 180)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfMergeResult.self, from: data)
+    }
+
+    func downloadWhatIfVideo(filmName: String) async throws -> Data {
+        let req = try makeRequest(path: "/api/whatif/download/\(encodePathSegment(filmName))", timeoutInterval: 180)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return data
+    }
+
+    func generateWhatIfSubtitles(
+        filmName: String,
+        shots: [WhatIfShotItem] = [],
+        fmt: String = "srt",
+        rtl: Bool = true
+    ) async throws -> WhatIfSubtitlesResult {
+        struct Payload: Encodable {
+            let film_name: String
+            let shots: [WhatIfShotItem]
+            let fmt: String
+            let rtl: Bool
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, shots: shots, fmt: fmt, rtl: rtl))
+        let req = try makeRequest(path: "/api/whatif/subtitles", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfSubtitlesResult.self, from: data)
+    }
+
+    func fetchWhatIfKitStatus() async throws -> WhatIfKitStatus {
+        let req = try makeRequest(path: "/api/whatif/kit/status", timeoutInterval: 20)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfKitStatus.self, from: data)
+    }
+
+    func configureWhatIfKit(
+        zipRelpath: String? = nil,
+        width: Int = 1280,
+        height: Int = 720,
+        fps: Int = 27,
+        preferGPU: Bool = true
+    ) async throws -> WhatIfKitStatus {
+        struct Payload: Encodable {
+            let zip_relpath: String?
+            let width: Int
+            let height: Int
+            let fps: Int
+            let prefer_gpu: Bool
+        }
+        let cleanZip = zipRelpath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = Payload(
+            zip_relpath: (cleanZip?.isEmpty == false) ? cleanZip : nil,
+            width: width,
+            height: height,
+            fps: fps,
+            prefer_gpu: preferGPU
+        )
+        let body = try JSONEncoder().encode(payload)
+        let req = try makeRequest(path: "/api/whatif/kit/configure", method: "POST", body: body, timeoutInterval: 60)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfKitStatus.self, from: data)
+    }
+
+    func enrichWhatIfShots(filmName: String, shots: [WhatIfShotItem]) async throws -> WhatIfEnrichResult {
+        struct Payload: Encodable {
+            let film_name: String
+            let shots: [WhatIfShotItem]
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, shots: shots))
+        let req = try makeRequest(path: "/api/whatif/enrich", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfEnrichResult.self, from: data)
+    }
+
+    func invalidateWhatIfShot(filmName: String, shotIndex: Int) async throws -> WhatIfInvalidateResult {
+        struct Payload: Encodable {
+            let film_name: String
+            let shot_index: Int
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, shot_index: max(0, shotIndex)))
+        let req = try makeRequest(path: "/api/whatif/invalidate-shot", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfInvalidateResult.self, from: data)
+    }
+
+    func planWhatIfChapters(
+        filmName: String,
+        shots: [WhatIfShotItem],
+        totalDuration: Double,
+        width: Int = 1280,
+        height: Int = 720,
+        fps: Int = 27,
+        targetChapterSec: Double = 75.0,
+        voiceProfile: String = "ar_male_narrator",
+        preferGPU: Bool = true
+    ) async throws -> WhatIfManifest {
+        struct Payload: Encodable {
+            let film_name: String
+            let shots: [WhatIfShotItem]
+            let total_duration: Double
+            let width: Int
+            let height: Int
+            let fps: Int
+            let target_chapter_sec: Double
+            let voice_profile: String
+            let prefer_gpu: Bool
+        }
+        struct Wrapper: Decodable {
+            let manifest: WhatIfManifest
+        }
+        let body = try JSONEncoder().encode(Payload(
+            film_name: filmName,
+            shots: shots,
+            total_duration: max(0.2, totalDuration),
+            width: width,
+            height: height,
+            fps: fps,
+            target_chapter_sec: targetChapterSec,
+            voice_profile: voiceProfile,
+            prefer_gpu: preferGPU
+        ))
+        let req = try makeRequest(path: "/api/whatif/chapters/plan", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(Wrapper.self, from: data).manifest
+    }
+
+    func saveWhatIfAsset(filmName: String, kind: String, assetID: String, spec: [String: String]) async throws -> Data {
+        struct Payload: Encodable {
+            let film_name: String
+            let kind: String
+            let asset_id: String
+            let spec: [String: String]
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, kind: kind, asset_id: assetID, spec: spec))
+        let req = try makeRequest(path: "/api/whatif/assets", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return data
+    }
+
+    func lockWhatIfAssets(filmName: String, characters: [String: [String: String]], sets: [String: [String: String]], verifyOnly: Bool = false) async throws -> WhatIfLockResult {
+        struct Payload: Encodable {
+            let film_name: String
+            let characters: [String: [String: String]]
+            let sets: [String: [String: String]]
+            let verify_only: Bool
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, characters: characters, sets: sets, verify_only: verifyOnly))
+        let req = try makeRequest(path: "/api/whatif/lock", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfLockResult.self, from: data)
+    }
+
+    func dispatchWhatIfChapters(filmName: String, nodeIDs: [String]) async throws -> WhatIfDispatchResult {
+        struct NodeSpec: Encodable {
+            let node_id: String
+            let healthy: Bool
+        }
+        struct Payload: Encodable {
+            let film_name: String
+            let nodes: [NodeSpec]
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, nodes: nodeIDs.map { NodeSpec(node_id: $0, healthy: true) }))
+        let req = try makeRequest(path: "/api/whatif/dispatch", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfDispatchResult.self, from: data)
+    }
+
+    func saveWhatIfSeriesBible(filmName: String, spec: [String: String]) async throws -> Data {
+        struct Payload: Encodable {
+            let film_name: String
+            let spec: [String: String]
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, spec: spec))
+        let req = try makeRequest(path: "/api/whatif/series-bible", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return data
+    }
+
+    func qaWhatIfFrame(relpath: String, expectedWidth: Int = 1280, expectedHeight: Int = 720) async throws -> WhatIfQAResult {
+        struct Payload: Encodable {
+            let relpath: String
+            let expected_width: Int
+            let expected_height: Int
+        }
+        let body = try JSONEncoder().encode(Payload(relpath: relpath, expected_width: expectedWidth, expected_height: expectedHeight))
+        let req = try makeRequest(path: "/api/whatif/qa-frame", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfQAResult.self, from: data)
+    }
+
+    func validateWhatIf3D(relpath: String) async throws -> WhatIf3DValidationResult {
+        struct Payload: Encodable {
+            let relpath: String
+        }
+        let body = try JSONEncoder().encode(Payload(relpath: relpath))
+        let req = try makeRequest(path: "/api/whatif/validate-3d", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIf3DValidationResult.self, from: data)
+    }
+
+    func buildWhatIfMetadata(filmName: String, title: String, scriptText: String, language: String = "ar") async throws -> WhatIfMetadataResult {
+        struct Payload: Encodable {
+            let film_name: String
+            let title: String
+            let script_text: String
+            let language: String
+        }
+        let body = try JSONEncoder().encode(Payload(film_name: filmName, title: title, script_text: scriptText, language: language))
+        let req = try makeRequest(path: "/api/whatif/metadata", method: "POST", body: body, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: req)
+        try validateHTTPResponse(response, data: data)
+        return try JSONDecoder().decode(WhatIfMetadataResult.self, from: data)
     }
 }

@@ -37,6 +37,7 @@ struct VideoStudioView: View {
     @State private var openedProjectNodeName: String?
     @State private var showProjectZIPImporter = false
     @State private var isImportingZIP = false
+    @State private var showWhatIfStudio = false
 
     // Parallax 2.5D inputs
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -202,6 +203,18 @@ struct VideoStudioView: View {
             .background(Color(.systemBackground))
             .navigationTitle("استوديو الفيديو")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showWhatIfStudio = true
+                    } label: {
+                        Label("What-If", systemImage: "film.stack")
+                    }
+                }
+            }
+            .sheet(isPresented: $showWhatIfStudio) {
+                WhatIfStudioSheet().environmentObject(session)
+            }
             .onChange(of: selectedPhotoItem) { _, newItem in
                 Task {
                     guard let newItem = newItem,
