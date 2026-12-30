@@ -360,7 +360,7 @@ class ColabAgentEndToEndTest(unittest.TestCase):
         responses = ["plan", write, call("list_files"), write,
                      call("read_file", path="sample.txt"), write,
                      call("run_command", command="grep -qx after sample.txt"),
-                     "summary", "review"]
+                     "summary", json.dumps({"accepted": True, "reason": "Verified the file content"})]
         with tempfile.TemporaryDirectory() as d, patch.object(m, "WORKSPACE_DIR", Path(d)), \
                 patch.object(m, "TEST_MODE", False), patch.object(m, "_agent_inference", side_effect=responses), \
                 patch.object(m, "_request_approval", return_value=(True, "")) as approval, \
@@ -401,7 +401,10 @@ class ColabAgentEndToEndTest(unittest.TestCase):
     def test_ecc_team_rules_and_prompt_evidence(self):
         m=self.agent_mod
         self.assertEqual(m.AgentRunRequest(goal="ok",model="example").max_steps,6)
-        self.assertEqual(self._request("POST","/api/agent/run",dict(goal="test",model="local",max_steps=17))[0],422)
+        self.assertEqual(self._request("POST","/api/agent/run",dict(goal="test",model="local",max_steps=81))[0],422)
+        self.assertEqual(m.AgentRunRequest(goal="test",model="local",max_steps=40).max_steps,40)
+        self.assertEqual(m.AgentRunRequest(goal="test",model="local",execution_mode="deep").max_steps,40)
+        self.assertEqual(m.AgentRunRequest(goal="test",model="local",execution_mode="deep",max_steps=12).max_steps,12)
         with tempfile.TemporaryDirectory() as d, patch.object(m,"WORKSPACE_DIR",Path(d)):
             (Path(d)/"AGENTS.md").write_text("A"*3000+"OMITTED")
             self.assertEqual(m._project_rules(),"A"*3000)

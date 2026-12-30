@@ -30,6 +30,32 @@ class CoreTests(unittest.TestCase):
         self.base=dict(branch="dev",sha="f"*40,date="2026")
         self.ok=lambda *a:True
 
+    def test_shared_execution_budget(self):
+        req = SimpleNamespace(max_steps=40, auto_continue_batches=1, time_budget_seconds=60)
+        self.assertEqual(core.execution_step_budget(req), 80)
+        with patch.object(core.time, "monotonic", side_effect=[100, 100, 160]):
+            budget = core.ExecutionBudget(req)
+            budget.take()
+            self.assertEqual(budget.used, 1)
+            self.assertFalse(budget.available())
+        budget = core.ExecutionBudget(SimpleNamespace(max_steps=1))
+        budget.take()
+        with self.assertRaises(core.Halt):
+            budget.take()
+
+    def test_develop_auto_batches_and_resume(self):
+        self.req.max_steps = 1
+        self.req.auto_continue_batches = 1
+        script = iter([dict(tasks=["Inspect"]),
+                       dict(tool="read_file", args=dict(path="app.py")),
+                       dict(tool="get_file_outline", args=dict(path="app.py"))])
+        with self.assertRaises(core.Halt):
+            self.run_script(script)
+        state = json.loads((self.d/"task.json").read_text())
+        self.assertEqual(state["turn"], 2)
+        self.assertEqual(state["tasks"][0]["status"], "running")
+        self.assertEqual(state["read"]["app.py"], core.sha(self.f.read_bytes()))
+
     def test_cursor_utf8_outline_and_references(self):
         raw=("نص طويل جدًا.\n"*32000+"THE_END").encode()
         (self.root/"big.txt").write_bytes(raw)

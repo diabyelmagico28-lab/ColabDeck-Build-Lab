@@ -36,6 +36,31 @@ struct SingleSkillResponse: Codable {
     let skill: SkillItem
 }
 
+enum AgentExecutionMode: String, CaseIterable, Identifiable {
+    case custom, quick, standard, deep
+    case longRunning = "long_running"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .custom: return "مخصص"
+        case .quick: return "مهمة سريعة"
+        case .standard: return "مهمة عادية"
+        case .deep: return "عمل عميق"
+        case .longRunning: return "مشروع طويل"
+        }
+    }
+    var steps: Int? {
+        switch self {
+        case .custom: return nil
+        case .quick: return 6
+        case .standard: return 16
+        case .deep: return 40
+        case .longRunning: return 80
+        }
+    }
+}
+
 enum AgentModeType: String, CaseIterable, Identifiable, Codable {
     case single = "single"
     case team = "team"
@@ -312,7 +337,80 @@ struct AgentPendingAction: Codable {
     }
 }
 
+struct AgentContextUsage: Codable {
+    let windowTokens: Int?
+    let modelLimitReported: Int?
+    let inputEstimate: Int
+    let outputReserved: Int
+    let originalMessages: Int
+    let sentMessages: Int
+    let compacted: Bool
+    let estimated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case windowTokens = "window_tokens"
+        case modelLimitReported = "model_limit_reported"
+        case inputEstimate = "input_estimate"
+        case outputReserved = "output_reserved"
+        case originalMessages = "original_messages"
+        case sentMessages = "sent_messages"
+        case compacted, estimated
+    }
+}
+
+struct AgentProgressTask: Identifiable, Codable {
+    let id: Int
+    let title: String
+    let status: String
+    let agent: String
+    let repair: Bool
+    let filesTouched: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, status, agent, repair
+        case filesTouched = "files_touched"
+    }
+}
+
+struct AgentRunProgress: Codable {
+    let source: String
+    let available: Bool
+    let phase: String
+    let operationCount: Int
+    let batchSteps: Int?
+    let activeTool: String?
+    let recoveryRequired: Bool
+    let reviewCompleted: Int?
+    let reviewTotal: Int?
+    let taskCompleted: Int?
+    let taskTotal: Int?
+    let tasks: [AgentProgressTask]
+    let turn: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case source, available, phase, tasks, turn
+        case operationCount = "operation_count"
+        case batchSteps = "batch_steps"
+        case activeTool = "active_tool"
+        case recoveryRequired = "recovery_required"
+        case reviewCompleted = "review_completed"
+        case reviewTotal = "review_total"
+        case taskCompleted = "task_completed"
+        case taskTotal = "task_total"
+    }
+}
+
+// Identity only; no credentials or duplicate start request in the handoff.
+struct AgentRunHandoff: Codable {
+    static let storageKey = "deck.agent.runHandoff"
+    let runID: String
+    let workspaceID: String?
+    let host: String
+}
+
 struct AgentRunResponse: Identifiable, Codable {
+    let progress: AgentRunProgress?
+    let contextUsage: AgentContextUsage?
     let runID: String
     let status: String
     let mode: String
@@ -347,7 +445,7 @@ struct AgentRunResponse: Identifiable, Codable {
             goal: goal,
             model: model,
             fallbackModel: fallbackModel, tokenBudget: tokenBudget, tokensUsed: tokensUsed,
-            tokenEstimatedCalls: tokenEstimatedCalls, lastInferenceModel: lastInferenceModel, workspaceID: workspaceID,
+            tokenEstimatedCalls: tokenEstimatedCalls, contextUsage: contextUsage, progress: progress, lastInferenceModel: lastInferenceModel, workspaceID: workspaceID,
             selectedAgents: selectedAgents,
             activeAgent: activeAgent,
             paused: false,
@@ -373,6 +471,8 @@ struct AgentRunResponse: Identifiable, Codable {
         tokenBudget: Int? = nil,
         tokensUsed: Int? = nil,
         tokenEstimatedCalls: Int? = nil,
+        contextUsage: AgentContextUsage? = nil,
+        progress: AgentRunProgress? = nil,
         lastInferenceModel: String? = nil,
         workspaceID: String? = nil,
         selectedAgents: [String]? = nil,
@@ -397,6 +497,8 @@ struct AgentRunResponse: Identifiable, Codable {
         self.tokenBudget = tokenBudget
         self.tokensUsed = tokensUsed
         self.tokenEstimatedCalls = tokenEstimatedCalls
+        self.contextUsage = contextUsage
+        self.progress = progress
         self.lastInferenceModel = lastInferenceModel
         self.workspaceID = workspaceID
         self.selectedAgents = selectedAgents
@@ -424,6 +526,8 @@ struct AgentRunResponse: Identifiable, Codable {
         tokenBudget = try c.decodeIfPresent(Int.self, forKey: .tokenBudget)
         tokensUsed = try c.decodeIfPresent(Int.self, forKey: .tokensUsed)
         tokenEstimatedCalls = try c.decodeIfPresent(Int.self, forKey: .tokenEstimatedCalls)
+        contextUsage = try c.decodeIfPresent(AgentContextUsage.self, forKey: .contextUsage)
+        progress = try? c.decodeIfPresent(AgentRunProgress.self, forKey: .progress)
         lastInferenceModel = try c.decodeIfPresent(String.self, forKey: .lastInferenceModel)
         workspaceID = try c.decodeIfPresent(String.self, forKey: .workspaceID)
         selectedAgents = try c.decodeIfPresent([String].self, forKey: .selectedAgents)
@@ -450,6 +554,8 @@ struct AgentRunResponse: Identifiable, Codable {
         case tokenBudget = "token_budget"
         case tokensUsed = "tokens_used"
         case tokenEstimatedCalls = "token_estimated_calls"
+        case contextUsage = "context_usage"
+        case progress
         case lastInferenceModel = "last_inference_model"
         case workspaceID = "workspace_id"
         case selectedAgents = "selected_agents"

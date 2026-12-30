@@ -13,6 +13,7 @@ struct AgentWorkspaceView: View {
     private func acceptDraft(_ item: SessionManager.WorkDraft) {
         selectedModel = item.model
         mode = item.mode
+        isolatedDevelopment = false
         if !item.selectedAgents.isEmpty {
             selectedAgentIDs = item.selectedAgents
         }
@@ -37,6 +38,10 @@ struct AgentWorkspaceView: View {
     }
 
     @State private var mode: AgentModeType = .orchestrator
+    @State private var isolatedDevelopment = false
+    @State private var nextDevelopmentInstruction = ""
+    @State private var handoffBusy = false
+    @AppStorage(AgentRunHandoff.storageKey) private var runHandoff = ""
     @State private var selectedModel: String = ""
     @State private var specialists: [SpecialistAgentItem] = SpecialistAgentItem.fallbackRoster
     @State private var selectedAgentIDs: [String] = ["project_manager", "coding_agent", "qa_agent"]
@@ -52,6 +57,8 @@ struct AgentWorkspaceView: View {
 
     @State private var goal: String = ""
     @State private var maxSteps: Int = 6
+    @State private var executionMode: AgentExecutionMode = .custom
+    @State private var timeBudgetMinutes = 30
     @State private var tokenBudget = 128000
     @State private var fallbackModel = ""
     @State private var autoContinueBatches: Int = 0
@@ -100,7 +107,7 @@ struct AgentWorkspaceView: View {
     }
 
     private var needsGitHubToken: Bool {
-        enabledToolIDs.contains("git_push") || enabledToolIDs.contains("git_clone") || enabledToolIDs.contains("github_api")
+        isolatedDevelopment || enabledToolIDs.contains("git_push") || enabledToolIDs.contains("git_clone") || enabledToolIDs.contains("github_api")
     }
 
     var body: some View {
@@ -266,6 +273,9 @@ struct AgentWorkspaceView: View {
                     }
                 }
             }
+            .onChange(of: runHandoff) { _, value in
+                if !value.isEmpty { Task { await consumeRunHandoff() } }
+            }
             .onDisappear {
                 pollTask?.cancel()
                 pollTask = nil
@@ -290,6 +300,10 @@ struct AgentWorkspaceView: View {
     }
 
     private func resumeActiveAgentRunIfNeeded() async {
+        if !runHandoff.isEmpty {
+            await consumeRunHandoff()
+            return
+        }
         if let existing = currentRun {
             if (existing.status == "queued" || existing.status == "running" || existing.status == "awaiting_approval"),
                pollTask == nil {
@@ -378,8 +392,16 @@ struct AgentWorkspaceView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .disabled(isolatedDevelopment)
 
-            if mode == .orchestrator {
+            Toggle("تطوير ColabDeck في نسخة معزولة", isOn: $isolatedDevelopment)
+                .disabled(isRunning)
+            if isolatedDevelopment {
+                Text("يحتاج موافقات للتعديلات. لا Build أو رفع تلقائي.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            if mode == .orchestrator && !isolatedDevelopment {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("الوكلاء المتخصصون (\(selectedAgentIDs.isEmpty ? "تلقائي" : "\(selectedAgentIDs.count)/16"))")
@@ -443,7 +465,17 @@ struct AgentWorkspaceView: View {
                 Text("كل طلب Gemini يحتاج موافقتك وقد يستهلك رصيدًا.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Stepper("الحد الأقصى للخطوات: \(maxSteps)", value: $maxSteps, in: 1...16)
+            Picker("نمط التنفيذ", selection: $executionMode) {
+                ForEach(AgentExecutionMode.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .onChange(of: executionMode) { _, mode in
+                if let steps = mode.steps { maxSteps = steps }
+            }
+            Stepper("الحد الأقصى للخطوات: \(maxSteps)", value: $maxSteps, in: 1...80)
+                .font(.subheadline).disabled(executionMode != .custom)
+            Stepper("ميزانية الوقت: \(timeBudgetMinutes) دقيقة", value: $timeBudgetMinutes, in: 5...120, step: 5)
                 .font(.subheadline)
 
             Stepper("دفعات الاستكمال التلقائي: +\(autoContinueBatches) (المجموع \(maxSteps * (1 + autoContinueBatches)) خطوة)", value: $autoContinueBatches, in: 0...3)
@@ -791,6 +823,12 @@ struct AgentWorkspaceView: View {
                 statusBadge(run.status)
             }
 
+            AgentRunProgressView(run: run)
+            if run.mode == "develop" {
+                DevelopmentProgress(run: run, client: activeRunClient, instruction: $nextDevelopmentInstruction)
+                    .id(run.runID)
+            }
+            if let usage = run.contextUsage { AgentContextUsageView(usage: usage) }
             if let budget = run.tokenBudget, let used = run.tokensUsed {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("التوكنز: \(used) / \(budget)").font(.caption.monospacedDigit())
@@ -1060,6 +1098,10 @@ struct AgentWorkspaceView: View {
             errorMessage = "اتصل بجلسة GPU أولاً."
             return
         }
+        if isolatedDevelopment && (!api.permitsDevelopmentToken || session.githubToken.isEmpty) {
+            errorMessage = "يلزم اتصال آمن ومفتاح GitHub لتطوير المستودع."
+            return
+        }
         activeRunClient = api
         activeRunNodeName = routed?.nodeName
         pollTask?.cancel()
@@ -1078,16 +1120,18 @@ struct AgentWorkspaceView: View {
                 mode: mode,
                 enabledSkills: Array(enabledSkillIDs).sorted(),
                 enabledTools: Array(enabledToolIDs).sorted(),
-                requireApproval: requireApproval,
+                requireApproval: isolatedDevelopment || requireApproval,
                 githubToken: needsGitHubToken ? session.githubToken : nil,
                 maxSteps: maxSteps,
                 selectedAgents: mode == .orchestrator ? selectedAgentIDs : [],
-                repoSubdir: repoSubdir.trimmingCharacters(in: .whitespacesAndNewlines),
+                repoSubdir: isolatedDevelopment ? nil : repoSubdir.trimmingCharacters(in: .whitespacesAndNewlines),
+                development: isolatedDevelopment,
                 autoECCGuardrails: autoECCGuardrails,
                 autoContinueBatches: autoContinueBatches,
-                sandboxAutoApprove: sandboxAutoApprove && !modelToUse.hasPrefix("gemini:") && !enabledToolIDs.contains("browser_edit"),
+                sandboxAutoApprove: !isolatedDevelopment && sandboxAutoApprove && !modelToUse.hasPrefix("gemini:") && !enabledToolIDs.contains("browser_edit"),
                 tokenBudget: tokenBudget,
-                fallbackModel: !modelToUse.hasPrefix("gemini:") && availableModels.contains(fallbackModel) ? fallbackModel : nil
+                fallbackModel: !modelToUse.hasPrefix("gemini:") && availableModels.contains(fallbackModel) ? fallbackModel : nil,
+                executionMode: executionMode, timeBudgetSeconds: timeBudgetMinutes * 60
             )
             currentRun = started
             pollTask = Task {
@@ -1111,6 +1155,42 @@ struct AgentWorkspaceView: View {
                 isRunning = false
             }
         }
+    }
+
+    private func consumeRunHandoff() async {
+        guard !handoffBusy, !runHandoff.isEmpty else { return }
+        handoffBusy = true
+        defer { handoffBusy = false }
+        let raw = runHandoff
+        guard let data = raw.data(using: .utf8),
+              let handoff = try? JSONDecoder().decode(AgentRunHandoff.self, from: data) else {
+            runHandoff = ""
+            return
+        }
+        let api = handoff.workspaceID.flatMap { session.client(forWorkspaceID: $0) }
+            ?? (session.client?.baseURLString == handoff.host ? session.client :
+                session.poolNodes.first(where: { $0.isEnabled && ColabAPIClient.normalizeBaseURL($0.baseURL) == handoff.host })
+                    .flatMap { session.nodeClient(for: $0) })
+        guard let api else {
+            errorMessage = "أعد الاتصال بالخادم الأصلي لفتح المهمة."
+            return
+        }
+        do {
+            let run = try await api.pollAgentRun(runID: handoff.runID)
+            guard runHandoff == raw, run.runID == handoff.runID,
+                  handoff.workspaceID == nil || handoff.workspaceID == run.workspaceID else { return }
+            pollTask?.cancel()
+            pollTask = nil
+            activeRunClient = api
+            activeRunNodeName = api.baseURLString
+            currentRun = run
+            runMediaURL = nil
+            nextDevelopmentInstruction = ""
+            errorMessage = nil
+            isRunning = ["queued", "running", "awaiting_approval"].contains(run.status)
+            runHandoff = ""
+            if isRunning { pollTask = Task { await pollRunLoop(runID: run.runID, api: api) } }
+        } catch { errorMessage = error.localizedDescription }
     }
 
     private func reconnectRun(_ run: AgentRunResponse) async {
@@ -1146,9 +1226,12 @@ struct AgentWorkspaceView: View {
             activeRunClient = api
             let resumed = try await api.resumeAgentRun(
                 runID: runID,
-                githubToken: needsGitHubToken ? session.githubToken : nil, addTokens: addTokens
+                githubToken: run.mode == "develop" ? (api.permitsDevelopmentToken ? session.githubToken : nil) : (needsGitHubToken ? session.githubToken : nil),
+                instruction: run.mode == "develop" && !nextDevelopmentInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nextDevelopmentInstruction : nil,
+                addTokens: addTokens
             )
             currentRun = resumed
+            nextDevelopmentInstruction = ""
             pollTask?.cancel()
             pollTask = Task { await pollRunLoop(runID: resumed.runID, api: api) }
         } catch {
@@ -1158,13 +1241,16 @@ struct AgentWorkspaceView: View {
     }
 
     private func retryRun(_ runID: String) async {
-        guard let api = activeRunClient ?? session.client else { return }
+        guard let run = currentRun, run.runID == runID,
+              let api = run.workspaceID.flatMap({ session.client(forWorkspaceID: $0) }) ?? activeRunClient else { return }
         errorMessage = nil
         isRunning = true
         do {
+            let checked = try await api.pollAgentRun(runID: runID)
+            guard run.workspaceID == nil || checked.workspaceID == run.workspaceID else { throw URLError(.cannotParseResponse) }
             let retried = try await api.retryAgentRun(
                 runID: runID,
-                githubToken: needsGitHubToken ? session.githubToken : nil
+                githubToken: run.mode == "develop" ? (api.permitsDevelopmentToken ? session.githubToken : nil) : (needsGitHubToken ? session.githubToken : nil)
             )
             currentRun = retried
             pollTask?.cancel()
@@ -1202,6 +1288,7 @@ struct AgentWorkspaceView: View {
         while !Task.isCancelled {
             do {
                 let updated = try await api.pollAgentRun(runID: runID)
+                guard !Task.isCancelled, currentRun?.runID == runID, updated.runID == runID else { return }
                 if let identity = currentRun?.workspaceID, updated.workspaceID != identity {
                     throw URLError(.cannotParseResponse)
                 }
@@ -1428,4 +1515,27 @@ private struct WorkspaceFilesSheet: View {
 private struct FilePreviewWrapper: Identifiable {
     let data: WorkspaceFileContentResponse
     var id: String { data.path }
+}
+
+
+struct AgentContextUsageView: View {
+    let usage: AgentContextUsage
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let window = usage.windowTokens, window > 0 {
+                Text("السياق التقديري: \(usage.inputEstimate) + \(usage.outputReserved) / \(window)")
+                    .font(.caption.monospacedDigit())
+                ProgressView(value: Double(min(window, max(0, usage.inputEstimate + usage.outputReserved))), total: Double(window))
+                Text("مدخلات + مساحة محجوزة للرد").font(.caption2)
+            } else {
+                Text("السياق التقديري: \(usage.inputEstimate) رمز؛ الحد غير معروف")
+                    .font(.caption.monospacedDigit())
+            }
+            if usage.compacted {
+                Text("تم ضغط السياق مع الحفاظ على الهدف والتعليمات").font(.caption2)
+            }
+        }
+        .foregroundStyle(.secondary)
+    }
 }

@@ -158,6 +158,10 @@ def _has_module(mod_name: str) -> bool:
         return False
 
 pkg_map = [
+    ("tree_sitter", "tree-sitter==0.27.0"),
+    ("tree_sitter_swift", "tree-sitter-swift==0.7.6"),
+    ("tree_sitter_kotlin", "tree-sitter-kotlin==1.2.0"),
+    ("tree_sitter_dart", "tree-sitter-dart==0.1.0"),
     ("huggingface_hub", "huggingface_hub"),
     ("yaml", "pyyaml"),
     ("fastapi", "fastapi"),

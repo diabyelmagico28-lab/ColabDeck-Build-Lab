@@ -5,10 +5,12 @@ struct DevelopmentSheet: View {
     let model: String
     let hasToken: Bool
     let previous: String?
-    let start: (String, Int, Bool, String?, String?, Int) -> Void
+    let start: (String, Int, Bool, String?, String?, Int, AgentExecutionMode, Int) -> Void
     @Binding var goal: String
     @Environment(\.dismiss) private var dismiss
     @State private var steps = 6
+    @State private var executionMode: AgentExecutionMode = .custom
+    @State private var timeBudgetMinutes = 30
     @State private var tokenBudget = 128000
     @State private var sendToken = false
     @State private var logText = ""
@@ -38,7 +40,17 @@ struct DevelopmentSheet: View {
                     Text("diabyelmagico28-lab/ColabDeck-Build-Lab").textSelection(.enabled)
                     Text(host ?? "اتصل بالخادم الرئيسي أولًا").foregroundStyle(.secondary)
                     Text(model)
-                    Stepper("خطوات الدفعة · \(steps)", value: $steps, in: 1...16)
+                    Picker("نمط التنفيذ", selection: $executionMode) {
+                        ForEach(AgentExecutionMode.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .onChange(of: executionMode) { _, mode in
+                        if let value = mode.steps { steps = value }
+                    }
+                    Stepper("خطوات الدفعة · \(steps)", value: $steps, in: 1...80)
+                        .disabled(executionMode != .custom)
+                    Stepper("ميزانية الوقت: \(timeBudgetMinutes) دقيقة", value: $timeBudgetMinutes, in: 5...120, step: 5)
                     Stepper("ميزانية التوكنز: \(tokenBudget)", value: $tokenBudget, in: 8000...1000000, step: 8000)
                     if hasToken {
                         Toggle("إرسال مفتاح GitHub للخادم لقراءة المستودع الخاص", isOn: $sendToken)
@@ -55,7 +67,7 @@ struct DevelopmentSheet: View {
                         let request = goal.trimmingCharacters(in: .whitespacesAndNewlines)
                         dismiss()
                         let log = logText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        start(request, steps, sendToken, log.isEmpty ? nil : log, reuse ? previous : nil, tokenBudget)
+                        start(request, steps, sendToken, log.isEmpty ? nil : log, reuse ? previous : nil, tokenBudget, executionMode, timeBudgetMinutes * 60)
                     }
                     .disabled(host == nil || logText.unicodeScalars.count > 100000 || goal.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 || goal.unicodeScalars.count > 3000)
                 }
@@ -384,6 +396,82 @@ private struct DevelopmentDiffView: View {
                 else if let page { history.append(page.offset) }
                 page = newPage
             } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+
+/// Shared server-backed progress for chat and Agent Workspace. Counts describe a
+/// particular plan or review, never a fabricated overall completion percentage.
+struct AgentRunProgressView: View {
+    let run: AgentRunResponse
+    @State private var expanded = false
+
+    private func phaseLabel(_ phase: String) -> String {
+        switch phase {
+        case "planning", "planner": return "إعداد الخطة"
+        case "executing", "worker": return "تنفيذ المهمة"
+        case "reviewing", "review", "reviewer": return "مراجعة التعديلات"
+        case "reviewed": return "اكتملت المراجعة"
+        case "completed": return "اكتمل التنفيذ"
+        case "preparing": return "تهيئة التنفيذ"
+        default: return "متابعة التنفيذ"
+        }
+    }
+
+    var body: some View {
+        if let progress = run.progress {
+            VStack(alignment: .leading, spacing: 6) {
+                if !progress.available {
+                    Label("تعذر قراءة نقطة التقدم؛ أعد الاتصال", systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.orange)
+                } else {
+                    HStack {
+                        Text(phaseLabel(progress.phase)).fontWeight(.semibold)
+                        Spacer()
+                        if let turn = progress.turn {
+                            Text("الخطوات المسجلة: \(turn)").monospacedDigit()
+                        } else if let steps = progress.batchSteps {
+                            Text("خطوات الدفعة: \(steps)").monospacedDigit()
+                        }
+                    }
+                    if let done = progress.taskCompleted, let total = progress.taskTotal, total > 0 {
+                        Text("المهام المنجزة: \(done) / \(total)").monospacedDigit()
+                        ProgressView(value: Double(max(0, min(done,total))), total: Double(total))
+                    }
+                    if let done = progress.reviewCompleted, let total = progress.reviewTotal, total > 0 {
+                        Text("أجزاء المراجعة المعتمدة: \(done) / \(total)").monospacedDigit()
+                        ProgressView(value: Double(max(0, min(done,total))), total: Double(total))
+                    }
+                    if let tool = progress.activeTool, run.status == "running" {
+                        Text(tool).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                    if !progress.tasks.isEmpty {
+                        DisclosureGroup("خطة التنفيذ", isExpanded: $expanded) {
+                            ForEach(progress.tasks) { task in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: task.status == "done" ? "checkmark.circle.fill" :
+                                            task.status == "running" ? "arrow.clockwise" : "circle")
+                                        .foregroundStyle(task.status == "done" ? Color.green : Color.secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(task.title).foregroundStyle(.primary)
+                                        Text(task.repair ? "إصلاح · \(task.agent)" : task.agent)
+                                            .font(.caption2)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                    }
+                }
+                if progress.recoveryRequired {
+                    Label("يوجد إجراء غير مؤكد؛ راجع الاستعادة قبل المتابعة", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 4)
         }
     }
 }

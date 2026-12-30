@@ -668,7 +668,9 @@ final class ColabAPIClient {
         autoContinueBatches: Int = 0,
         sandboxAutoApprove: Bool = false,
         tokenBudget: Int = 128000,
-        fallbackModel: String? = nil
+        fallbackModel: String? = nil,
+        executionMode: AgentExecutionMode = .custom,
+        timeBudgetSeconds: Int = 1800
     ) async throws -> AgentRunResponse {
         struct Payload: Encodable {
             let goal: String
@@ -682,6 +684,8 @@ final class ColabAPIClient {
             let prior_run_id: String?
             let github_token: String?
             let max_steps: Int
+            let execution_mode: String
+            let time_budget_seconds: Int
             let token_budget: Int
             let fallback_model: String?
             let auto_continue_batches: Int
@@ -691,7 +695,7 @@ final class ColabAPIClient {
         }
         let cleanGH = githubToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSubdir = repoSubdir?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clampedSteps = max(1, min(16, maxSteps))
+        let clampedSteps = max(1, min(80, maxSteps))
         let clampedBatches = max(0, min(3, autoContinueBatches))
         let body = try JSONEncoder().encode(
             Payload(
@@ -706,6 +710,8 @@ final class ColabAPIClient {
                 prior_run_id: priorRunID,
                 github_token: (cleanGH?.isEmpty == false) ? cleanGH : nil,
                 max_steps: clampedSteps,
+                execution_mode: executionMode.rawValue,
+                time_budget_seconds: max(30, min(7200, timeBudgetSeconds)),
                 token_budget: tokenBudget,
                 fallback_model: fallbackModel,
                 auto_continue_batches: clampedBatches,
@@ -1658,7 +1664,7 @@ extension ColabAPIClient {
         }
         let prefix = plan.build_branch ? "build/agent-" : "review/agent-"
         guard approvePush, approveBuild, approvePR == plan.create_pr, permitsDevelopmentToken, !githubToken.isEmpty,
-              plan.repository == "diabyelmagico28-lab/ColabDeck",
+              plan.repository == "diabyelmagico28-lab/ColabDeck-Build-Lab",
               id.range(of: "^agent_[a-f0-9]{10}$", options: .regularExpression) != nil,
               plan.branch == prefix + String(id.dropFirst("agent_".count)),
               !["main", "master"].contains(plan.source),
@@ -1687,7 +1693,7 @@ extension ColabAPIClient {
             let approve_push, approve_build: Bool
         }
         guard approvePush, approveBuild, permitsDevelopmentToken, !githubToken.isEmpty,
-              preview.repository == "diabyelmagico28-lab/ColabDeck",
+              preview.repository == "diabyelmagico28-lab/ColabDeck-Build-Lab",
               preview.branch == "build/agent-" + String(id.dropFirst("agent_".count)) else {
             throw URLError(.userAuthenticationRequired)
         }

@@ -20,9 +20,12 @@ class RunReliabilityTests(unittest.TestCase):
             "status": "running", "model": "local", "token_budget": 10000, "tokens_used": 0,
             "token_estimated_calls": 0, "checkpoint": {"req_snapshot": {"goal": "test", "model": "local"}}}}, clear=True))
         self.messages = [{"role": "user", "content": "hello"}]
+        # Freeze model resource discovery: this suite never queries a real provider.
+        self.enterContext(patch.object(a,"_detect_model_context",return_value=None))
+        self.enterContext(patch.object(a,"_recommended_num_ctx",return_value=4096))
 
     def test_budget_reserves_before_network_and_reconciles_usage(self):
-        def inference(model, messages, *, max_output_tokens, usage):
+        def inference(model, messages, *, max_output_tokens, usage, tools=None, context_window=None):
             self.assertGreater(a.STATE.agent_runs[self.run]["tokens_used"], 0)
             self.assertLessEqual(max_output_tokens, 4096)
             self.assertTrue(a.AGENT_RUNS_FILE.is_file())
@@ -73,7 +76,7 @@ class RunReliabilityTests(unittest.TestCase):
             self.assertEqual(result["token_budget"], 10000)
             self.assertTrue(result["checkpoint"]["req_snapshot"]["require_approval"])
         with self.assertRaises(ValueError):
-            a.AgentRunRequest(goal="test", model="local", max_steps=17)
+            a.AgentRunRequest(goal="test", model="local", max_steps=a.agent_core.MAX_AGENT_STEPS+1)
         with self.assertRaises(ValueError):
             a.AgentRunRequest(goal="test", model="local", token_budget=0)
 
@@ -136,7 +139,8 @@ class RunReliabilityTests(unittest.TestCase):
         result = {"message": {"content": "ok"}, "prompt_eval_count": 200, "eval_count": 25}
         with patch.object(a, "_unload_video_if_loaded"), patch.object(a, "ollama_request_json", return_value=result) as call:
             self.assertEqual(a._agent_inference(self.run, "local", self.messages), "ok")
-        self.assertEqual(call.call_args.kwargs["payload"]["options"]["num_predict"], 4096)
+        self.assertEqual(call.call_args.kwargs["payload"]["options"]["num_predict"], 1024)
+        self.assertEqual(call.call_args.kwargs["payload"]["options"]["num_ctx"], 4096)
         self.assertEqual(a.STATE.agent_runs[self.run]["tokens_used"], 225)
 
     def test_swift_wire_fields(self):

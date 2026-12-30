@@ -1494,6 +1494,8 @@ struct ChatDetailView: View {
                         DevelopmentProgress(run: run, client: supervisorRunClient, instruction: $nextInstruction)
                             .id(run.runID)
                     }
+                    AgentRunProgressView(run: run)
+                    if let usage = run.contextUsage { AgentContextUsageView(usage: usage) }
                     if let budget = run.tokenBudget, let used = run.tokensUsed {
                         Text("التوكنز: \(used) / \(budget)").font(.caption.monospacedDigit())
                         ProgressView(value: Double(min(used, budget)), total: Double(max(1, budget)))
@@ -1550,9 +1552,13 @@ struct ChatDetailView: View {
                     }
 
                     HStack(spacing: 8) {
-                        if run.mode != "develop", let decision = supervisorDecision {
+                        if let api = supervisorRunClient {
                             Button("فتح في مساحة الوكلاء") {
-                                handoffSupervisorToWorkspace(decision: decision, autoStart: false)
+                                let handoff = AgentRunHandoff(runID: run.runID, workspaceID: run.workspaceID, host: api.baseURLString)
+                                if let data = try? JSONEncoder().encode(handoff), let value = String(data: data, encoding: .utf8) {
+                                    UserDefaults.standard.set(value, forKey: AgentRunHandoff.storageKey)
+                                    selectedTab = 3
+                                }
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
@@ -1701,7 +1707,7 @@ struct ChatDetailView: View {
         return run.runID
     }
 
-    private func beginDevelopment(_ goal: String, _ steps: Int, _ sendToken: Bool, _ log: String?, _ prior: String?, _ tokenBudget: Int) {
+    private func beginDevelopment(_ goal: String, _ steps: Int, _ sendToken: Bool, _ log: String?, _ prior: String?, _ tokenBudget: Int, _ executionMode: AgentExecutionMode, _ timeBudgetSeconds: Int) {
         guard let api = session.client, !hasPendingRun else { return }
         if (sendToken || log != nil) && !api.permitsDevelopmentToken {
             errorMessage = "اتصل بخادم HTTPS قبل إرسال سجل أو مفتاح GitHub."
@@ -1726,7 +1732,8 @@ struct ChatDetailView: View {
                 let run = try await api.startAgentRun(goal: goal, model: model, mode: .orchestrator,
                     enabledSkills: [], enabledTools: [], requireApproval: true, githubToken: token,
                     maxSteps: steps, development: true, autoECCGuardrails: autoECCGuardrails,
-                    buildLog: log, priorRunID: prior, tokenBudget: tokenBudget)
+                    buildLog: log, priorRunID: prior, tokenBudget: tokenBudget,
+                    executionMode: executionMode, timeBudgetSeconds: timeBudgetSeconds)
                 startingDevelopment = false
                 supervisorDecision = decision
                 supervisorRun = run
@@ -2260,12 +2267,11 @@ struct ChatDetailView: View {
             supervisorDecision = saved.decision
             supervisorRunClient = api
             supervisorRun = restored
-            if saved.decision.suggestedMode == "develop",
-               restored.status == "completed",
-               UserDefaults.standard.string(forKey: runStorageKey + ".delivered") == saved.id {
+            if restored.status == "completed" {
+                deliverSupervisorAnswer(restored, decision: saved.decision)
                 return
             }
-            if ["completed", "failed", "cancelled", "paused"].contains(restored.status) {
+            if ["failed", "cancelled", "paused"].contains(restored.status) {
                 return
             }
             supervisorPollTask?.cancel()
@@ -2317,23 +2323,13 @@ struct ChatDetailView: View {
         while !Task.isCancelled {
             do {
                 let updated = try await api.pollAgentRun(runID: runID)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, supervisorRun?.runID == runID, updated.runID == runID else { return }
+                if let identity = supervisorRun?.workspaceID, updated.workspaceID != identity { throw URLError(.cannotParseResponse) }
                 errors = 0
                 supervisorRun = updated
                 if ["completed", "failed", "cancelled", "paused"].contains(updated.status) {
-                    if updated.status == "completed", let answer = updated.finalAnswer, !answer.isEmpty, !conversation.isDeleted {
-                        let header = "🤖 **\(decision.primaryAgentName)**\n\n"
-                        let item = ChatMessageItem(role: "assistant", content: header + answer)
-                        modelContext.insert(item)
-                        item.conversation = conversation
-                        conversation.updatedAt = Date()
-                        do { try modelContext.save() } catch { session.statusBanner = "تعذّر حفظ التعديلات. \(error.localizedDescription)" }
-                        cachedExportText = buildMarkdownExportText()
-                        if updated.mode == "develop" {
-                            UserDefaults.standard.set(updated.runID, forKey: runStorageKey + ".delivered")
-                        } else {
-                            UserDefaults.standard.removeObject(forKey: runStorageKey)
-                        }
+                    if updated.status == "completed" {
+                        deliverSupervisorAnswer(updated, decision: decision)
                     } else if updated.status == "failed" {
                         errorMessage = updated.error ?? "فشلت مهمة المشرف الذكي."
                     }
@@ -2355,6 +2351,39 @@ struct ChatDetailView: View {
             }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
         }
+    }
+
+    // Recover a completion that occurred while chat was closed, without inserting
+    // another message when the same run is viewed again.
+    private func deliverSupervisorAnswer(_ run: AgentRunResponse, decision: ChatRouteDecision) {
+        guard let answer = run.finalAnswer, !answer.isEmpty, !conversation.isDeleted else { return }
+        let defaults = UserDefaults.standard
+        let deliveredKey = runStorageKey + ".delivered"
+        let pendingKey = runStorageKey + ".deliveryPending"
+        guard defaults.string(forKey: deliveredKey) != run.runID else {
+            if run.mode != "develop" { defaults.removeObject(forKey: runStorageKey) }
+            return
+        }
+        let content = "🤖 **\(decision.primaryAgentName)**\n\n" + answer
+        let previous = conversation.messages.sorted { $0.createdAt < $1.createdAt }.last
+        let alreadySaved = defaults.string(forKey: pendingKey) == run.runID && previous?.content == content
+        if !alreadySaved {
+            defaults.set(run.runID, forKey: pendingKey)
+            let item = ChatMessageItem(role: "assistant", content: content)
+            modelContext.insert(item)
+            item.conversation = conversation
+            conversation.updatedAt = Date()
+            do { try modelContext.save() }
+            catch {
+                modelContext.delete(item)
+                errorMessage = error.localizedDescription
+                return
+            }
+            cachedExportText = buildMarkdownExportText()
+        }
+        defaults.set(run.runID, forKey: deliveredKey)
+        defaults.removeObject(forKey: pendingKey)
+        if run.mode != "develop" { defaults.removeObject(forKey: runStorageKey) }
     }
 
     private func respondToSupervisorApproval(runID: String, approved: Bool, expected: String?) async {
