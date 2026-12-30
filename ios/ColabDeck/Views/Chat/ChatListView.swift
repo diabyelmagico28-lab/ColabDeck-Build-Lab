@@ -405,6 +405,7 @@ struct ChatListView: View {
             return
         }
         UserDefaults.standard.removeObject(forKey: "deck.supervisor." + conv.id.uuidString)
+        UserDefaults.standard.removeObject(forKey: "deck.supervisor." + conv.id.uuidString + ".tasks")
         UserDefaults.standard.removeObject(forKey: "deck.host." + conv.id.uuidString)
         for url in files {
             try? FileManager.default.removeItem(at: url)

@@ -1287,7 +1287,7 @@ struct AgentWorkspaceView: View {
         var consecutiveErrors = 0
         while !Task.isCancelled {
             do {
-                let updated = try await api.pollAgentRun(runID: runID)
+                let updated = try await api.pollAgentRun(runID: runID, previous: currentRun)
                 guard !Task.isCancelled, currentRun?.runID == runID, updated.runID == runID else { return }
                 if let identity = currentRun?.workspaceID, updated.workspaceID != identity {
                     throw URLError(.cannotParseResponse)

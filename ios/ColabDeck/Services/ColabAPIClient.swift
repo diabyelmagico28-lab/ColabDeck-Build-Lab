@@ -619,6 +619,8 @@ final class ColabAPIClient {
         recentMessages: [[String: String]] = [],
         model: String? = nil,
         installedModels: [String] = [],
+        taskRunIDs: [String] = [],
+        localOnly: Bool = false,
         useLLM: Bool = false
     ) async throws -> ChatRouteDecision {
         struct Payload: Encodable {
@@ -626,6 +628,8 @@ final class ColabAPIClient {
             let recent_messages: [[String: String]]
             let model: String?
             let installed_models: [String]
+            let task_run_ids: [String]
+            let local_only: Bool
             let use_llm: Bool
         }
         let body = try JSONEncoder().encode(
@@ -634,6 +638,8 @@ final class ColabAPIClient {
                 recent_messages: recentMessages,
                 model: model,
                 installed_models: installedModels,
+                task_run_ids: Array(taskRunIDs.suffix(64)),
+                local_only: localOnly,
                 use_llm: useLLM
             )
         )
@@ -745,12 +751,26 @@ final class ColabAPIClient {
         return url
     }
 
-    func pollAgentRun(runID: String) async throws -> AgentRunResponse {
+    func pollAgentRun(runID: String, previous: AgentRunResponse? = nil) async throws -> AgentRunResponse {
+        struct Cursor: Decodable { let after_step: String? }
         let safeID = encodePathSegment(runID)
-        let req = try makeRequest(path: "/api/agent/runs/\(safeID)", timeoutInterval: 20)
+        let cursor = previous?.runID == runID ? previous?.steps.last?.id : nil
+        let query = cursor.map { [URLQueryItem(name: "after_step", value: $0)] }
+        let req = try makeRequest(path: "/api/agent/runs/\(safeID)", timeoutInterval: 20, queryItems: query)
         let (data, response) = try await session.data(for: req)
         try validateHTTPResponse(response, data: data)
-        return try JSONDecoder().decode(AgentRunResponse.self, from: data)
+        var next = try JSONDecoder().decode(AgentRunResponse.self, from: data)
+        guard next.runID == runID else { throw URLError(.cannotParseResponse) }
+        if let echoed = try JSONDecoder().decode(Cursor.self, from: data).after_step {
+            guard let previous, cursor == echoed, previous.workspaceID == next.workspaceID else {
+                throw URLError(.cannotParseResponse)
+            }
+            if next.progress?.operationCount != previous.steps.count + next.steps.count {
+                return try await pollAgentRun(runID: runID)
+            }
+            next.steps = next.steps.isEmpty ? previous.steps : previous.steps + next.steps
+        }
+        return next
     }
 
     func claimGeminiAction(runID: String, actionID: String) async throws {

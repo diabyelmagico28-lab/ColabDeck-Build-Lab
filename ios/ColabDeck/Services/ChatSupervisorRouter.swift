@@ -388,12 +388,69 @@ enum ChatSupervisorRouter {
         )
     }
 
+    static func isTranscript(_ message: String) -> Bool {
+        message.range(of: #"(?im)^\s*###\s+(?:أنت|انت|المساعد|user|assistant)\s*$"#, options: .regularExpression) != nil
+    }
+
+    static func requestsReplay(_ message: String) -> Bool {
+        let text = normalize(message)
+        return text.contains("تنقي محادثه") ||
+            (text.range(of: #"\bو?جرب\b"#, options: .regularExpression) != nil &&
+                (text.contains("المحادثه") || text.contains("الشات")))
+    }
+
+    static func needsConversation(_ message: String) -> Bool {
+        let text = normalize(message).trimmingCharacters(in: CharacterSet(charactersIn: " .!؟"))
+        return requestsReplay(message) || ["راجع تاني", "راجع مره تانيه"].contains(text)
+            || (text.contains("شوف المشاريع دي") && text.contains("مفتوحه المصدر"))
+            || text.range(of: #"^(?:(?:تمام|ابدا|حاول|طيب|ماشي)\s+)*(?:تحل|حل|صلح|اصلح) المشاكل دي\b"#, options: .regularExpression) != nil
+    }
+
+    static func asksBeforeExecution(_ message: String) -> Bool {
+        normalize(message).range(of: #"قبل (?:ما\s*|م)?(?:تبدا|تنفذ|تشتغل|التنفيذ|البدء)[^.!؟،]{0,60}(?<!\w)(?:جاوب|رد|قولي|قول لي|وضح|اشرح|سؤال)"#, options: .regularExpression) != nil
+    }
+
+    static func requestsResume(_ message: String) -> Bool {
+        let text = normalize(message).trimmingCharacters(in: CharacterSet(charactersIn: " .!؟"))
+        return ["كمل", "استكمل", "كمل المهمه", "تابع التنفيذ", "resume task"].contains(text)
+    }
+
+    static func requestsTask(_ message: String) -> Bool {
+        normalize(message).range(of: #"^(?:(?:تمام|ماشي|طيب|لو سمحت|يلا|موافق)[،, ]+)*(?:ابدا|ابدء|نفذ|اشتغل|start|execute)\b.*(?:المهمه|مهمه|task)\s+(?:رقم\s+)?(?:\d{1,2}|الاول[ي]?|الثانيه?|التانيه|الثالثه?|التالته|الرابعه?|الخامسه?|السادسه|السابعه|الثامنه|التاسعه|العاشره)\b"#, options: .regularExpression) != nil
+    }
+
+    static func requestsCIReview(_ message: String) -> Bool {
+        let text = normalize(message)
+        return text.range(of: #"اختبار(?:ات)? (?:تكامل|شامل)|integration tests?|(?:البناء|الbuild|build|البيلد|github actions) (?:واقف|وقف|فشل|معلق|متعطل|stuck|failed)|^(?:لا[،, ]+|تمام[،, ]+|طيب[،, ]+)?(?:حلها|صلحها|اصلحها|عالجها|صلح|اصلح).{0,90}(?:هناك|البناء|البيلد|build)"#, options: .regularExpression) != nil
+    }
+
+    static func restrictRelease(_ messages: [String]) -> Bool {
+        messages.contains { text in
+            normalize(text).range(of: #"(?:متعملش|ما تعملش|ممنوع|بدون|لا تعمل|لا تشغل|no |do not |don't )[^.،]{0,40}(?:build|بناء|رفع|push)|مترفعش|لا ترفع"#, options: .regularExpression) != nil
+        }
+    }
+
+    static func projectFollowup(_ message: String, history: [String]) -> Bool {
+        if requestsCIReview(message) { return true }
+        let text = normalize(message).trimmingCharacters(in: CharacterSet(charactersIn: " .!؟"))
+        if text.range(of: #"^(?:تمام )?ارفع (?:ع|علي) (?:الحاويه العامه|المستودع العام|الريبو العام)(?: الموجوده?)?(?: بس| فقط)?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        let status = text.range(of: #"^(?:هل )?(?:في|فيه|فاضل) (?:مهام|حاجه|حاجات) (?:تاني|تانيه|باقيه)(?: كده)?$"#, options: .regularExpression) != nil
+        let build = text.range(of: #"^(?:تمام )?(?:ابني|اعمل build|شغل البناء)(?: و(?:انشي|انشئ|انشا|اعمل)(?: (?:ال)?ipa)?)?(?: الاول| بس| فقط)?$"#, options: .regularExpression) != nil
+        return (status || build) && history.suffix(32).contains {
+            hasAny(normalize($0), ["github", "جيت هب", "المهمه", "مهام", "colabdeck", "تطبيق", "برمجه", "task", "tasks", "plan"])
+        }
+    }
+
     static func route(
         message: String,
         recentMessages: [(role: String, content: String)],
         model: String?,
         installedModels: [String] = [],
         api: ColabAPIClient?,
+        taskRunIDs: [String] = [],
+        localOnly: Bool = false,
         useLLM: Bool = false
     ) async -> ChatRouteDecision {
         let userOnly = recentMessages.filter { $0.role == "user" }.map(\.content)
@@ -402,17 +459,88 @@ enum ChatSupervisorRouter {
             recentMessages: recentMessages.map(\.content),
             recentUserMessages: userOnly
         )
-        guard let api else { return local }
-        let payloadMsgs = recentMessages.suffix(6).map { ["role": $0.role, "content": String($0.content.prefix(450))] }
+        var prior = userOnly.last == message ? Array(userOnly.dropLast()) : userOnly
+        var target = normalize(message)
+        while ["حاول", "حاول تاني", "retry", "try again"].contains(target), let previous = prior.popLast() {
+            target = normalize(previous)
+        }
+        let hasGitHubHistory = prior.contains { $0.lowercased().contains("https://github.com/") }
+        let clarification = target.hasPrefix("https://github.com/") && prior.last.map {
+            normalize($0).range(of: #"^(?:ممكن |لو سمحت )?(?:شوف|بص|افحص|راجع|اعرض|هات|inspect|check|show|review).*(?:github|جيت\s*ها?ب|مستودع|ريبو|repo)"#, options: .regularExpression) != nil
+        } == true
+        let inspect = clarification || (target.range(of: #"^(?:ممكن |لو سمحت )?(?:شوف|بص|افحص|راجع|اعرض|هات|inspect|check|show|review)"#, options: .regularExpression) != nil
+            && (hasAny(target, ["github", "github.com", "جيت هب", "جيت هاب", "جيتهاب", "جيتهب", "مستودع", "ريبو", "repo"])
+                || (target.contains("المشروع") && hasGitHubHistory))
+            && (!hasAny(target, ["وارفع", "وعدل", "واصلح", "وابني", "push", "deploy", "fix"])
+                || hasAny(target, ["من غير", "بدون", "للقراءة", "read-only", "don't", "do not"])))
+        let unavailable = ChatRouteDecision(
+            shouldDelegate: true, confidence: 1, intentCategory: "github_inspection",
+            reasonAR: "تعذّر تأكيد مسار القراءة فقط. اتصل بخادم محدّث وأعد طلب الفحص.",
+            primaryAgent: "coding_agent", primaryAgentName: "GitHub", selectedAgents: [],
+            recommendedTools: [], suggestedMode: "orchestrator", suggestedAction: "ask_repository",
+            extractedURL: nil, refinedGoal: "", classifierSource: "local")
+        let followup = projectFollowup(message, history: userOnly)
+        let sequence = requestsTask(message) || followup
+        let missingPlan = ChatRouteDecision(
+            shouldDelegate: false, confidence: 1, intentCategory: "task_sequence",
+            reasonAR: "تعذّر تأكيد المهمة من الخطة. اتصل بالخادم المحدّث وأعد الطلب.",
+            primaryAgent: "coding_agent", primaryAgentName: "وكيل البرمجة", selectedAgents: [],
+            recommendedTools: [], suggestedMode: "orchestrator", suggestedAction: "ask_task",
+            extractedURL: nil, refinedGoal: "", classifierSource: "task_sequence")
+        let fallback = sequence || (localOnly && local.shouldDelegate) ? missingPlan : (inspect ? unavailable : local)
+        guard let api else { return fallback }
+        let history = sequence ? recentMessages.filter { item in
+            guard item.role == "user" else { return false }
+            let text = normalize(item.content)
+            return hasAny(text, ["github.com", "فرع", "branch", "مهمه", "مهام", "خطه", "task", "tasks", "plan", "متعملش", "ممنوع",
+                                 "لا ترفع", "مترفعش", "بدون", "no build", "do not", "don't"])
+        } : recentMessages
+        let payloadMsgs = history.suffix(sequence ? 32 : 8).map { item -> [String: String] in
+            if sequence {
+                return ["role": "user", "content": item.content.count <= 4000 ? item.content : "[plan too long]"]
+            }
+            if inspect && item.role == "user" {
+                // Never cut a repository or branch in half. Send only matching context lines.
+                let lines = item.content.components(separatedBy: .newlines).filter {
+                    let line = normalize($0)
+                    return hasAny(line, ["github.com", "المستودع العام", "public repo", "فرع", "branch",
+                                         "جيت هب", "جيت هاب", "جيتهاب", "جيتهب", "المشروع", "مستودع", "ريبو", "repo"])
+                }
+                let context = item.content.count <= 450 ? item.content : lines.joined(separator: "\n")
+                return ["role": item.role, "content": context.count <= 4000 ? context : "https://github.com/"]
+            }
+            return ["role": item.role, "content": String(item.content.prefix(450))]
+        }
         if let remote = try? await api.routeChatMessage(
             message: message,
             recentMessages: payloadMsgs,
             model: model,
             installedModels: installedModels,
-            useLLM: useLLM
+            taskRunIDs: followup ? taskRunIDs : [],
+            localOnly: localOnly,
+            useLLM: useLLM && !followup
         ) {
+            if requestsCIReview(message) {
+                if remote.suggestedAction == "ask_repository" { return remote }
+                guard remote.suggestedAction == "agent_run", remote.shouldDelegate,
+                      remote.recommendedTools == ["github_inspect"],
+                      remote.refinedGoal.hasPrefix("github_ci_") else { return unavailable }
+                return remote
+            }
+            if localOnly && remote.suggestedAction == "agent_run" {
+                let allowed = Set(["list_files", "search_files", "read_file", "patch_file", "write_file",
+                                   "git_status_diff", "verify_app_project", "git_clone", "github_inspect"])
+                guard !remote.recommendedTools.isEmpty, Set(remote.recommendedTools).isSubset(of: allowed)
+                    else { return missingPlan }
+            }
+            if followup && (remote.shouldDelegate || !remote.recommendedTools.isEmpty ||
+                !["ask_task","ask_repository","task_status","review_build","review_push"].contains(remote.suggestedAction)) {
+                return missingPlan
+            }
+            if sequence && remote.classifierSource != "task_sequence" { return missingPlan }
+            if inspect && remote.recommendedTools != ["github_inspect"] { return unavailable }
             return remote
         }
-        return local
+        return fallback
     }
 }

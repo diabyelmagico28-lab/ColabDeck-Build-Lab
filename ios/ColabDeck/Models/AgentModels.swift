@@ -427,7 +427,7 @@ struct AgentRunResponse: Identifiable, Codable {
     let paused: Bool?
     let canResume: Bool?
     let canRetry: Bool?
-    let steps: [AgentLogEntry]
+    var steps: [AgentLogEntry]
     let pendingAction: AgentPendingAction?
     let finalAnswer: String?
     let mediaID: String?

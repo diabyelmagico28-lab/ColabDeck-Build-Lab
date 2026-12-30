@@ -77,6 +77,12 @@ struct RPCClusterPanel: View {
             Text(gb(s.total_pooled_vram_gb)).font(.largeTitle.bold()).monospacedDigit()
             Text("الرئيسي · \(s.coordinator_gpu.name ?? "بلا GPU") · \(gb(s.coordinator_gpu.vram_total_gb ?? 0))")
             Text("الخوادم المتصلة · \(s.online_worker_count) · \(gb(max(0, s.total_pooled_vram_gb - (s.coordinator_gpu.vram_total_gb ?? 0))))")
+            if let local = s.coordinator_gpu.vram_free_gb, let remote = s.remote_free_gb {
+                let ids = s.active ? s.worker_ids : chosen
+                let selected = s.workers.filter { $0.online && ids.contains($0.id) }.reduce(0.0) { $0 + $1.vram_free_gb }
+                Text("المتاح محليًا \(gb(local)) · عن بُعد \(gb(remote))")
+                Text("المتاح للمجموعة المحددة \(gb(local + selected))").font(.subheadline.bold())
+            }
             Text("السعة المتصلة تقديرية. التوزيع الفعلي يعتمد على الأجهزة المحددة والذاكرة المتاحة.").font(.footnote).foregroundStyle(.secondary)
             if let model = s.active_model {
                 Text(model).font(.body.monospaced()).textSelection(.enabled)
@@ -110,6 +116,9 @@ struct RPCClusterPanel: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(worker.name).bold()
                         Text(worker.online ? "متصل" : "غير متصل").foregroundStyle(worker.online ? Color.green : Color.orange)
+                        if let age = worker.heartbeat_age_seconds {
+                            Text("آخر إشارة منذ \(age) ث").font(.caption).foregroundStyle(.secondary)
+                        }
                         Text(worker.gpu_name)
                         Text("الإجمالي \(gb(worker.vram_total_gb)) · المتاح \(gb(worker.vram_free_gb))")
                         Text(worker.rpc_addr).monospaced().textSelection(.enabled)

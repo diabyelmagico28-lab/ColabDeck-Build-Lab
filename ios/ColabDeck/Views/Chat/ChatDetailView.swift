@@ -119,6 +119,8 @@ struct ChatDetailView: View {
     @State private var supervisorRunClient: ColabAPIClient?
     @State private var supervisorRunNodeName: String?
     @State private var supervisorPollTask: Task<Void, Never>?
+    @State private var startingSupervisor = false
+    @State private var routingSupervisor = false
     @State private var supervisorApprovalBusy = false
     @State private var supervisorPromptText = ""
     @State private var showDevelopment = false
@@ -357,7 +359,7 @@ struct ChatDetailView: View {
             DevelopmentSheet(host: session.client?.baseURLString, model: developmentModel,
                              hasToken: !session.githubToken.isEmpty, previous: previousDevelopmentID, start: beginDevelopment, goal: $developmentGoal)
         }
-        .task(id: conversation.id) { await restoreSupervisor() }
+        .task(id: supervisorConnectionKey) { await restoreSupervisor() }
         .onChange(of: selectedHost) { _, value in
             UserDefaults.standard.set(value, forKey: "deck.host." + conversation.id.uuidString)
         }
@@ -1044,7 +1046,7 @@ struct ChatDetailView: View {
     private var canSend: Bool {
         let hasText = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasImg = attachedImageData != nil
-        return !voice.recording && !voice.authorizing && available && (hasText || hasImg) && !isProcessingImage && connected && !isStreaming
+        return !routingSupervisor && !voice.recording && !voice.authorizing && available && (hasText || hasImg) && !isProcessingImage && connected && !isStreaming
     }
 
     private func checkpoint() {
@@ -1213,6 +1215,10 @@ struct ChatDetailView: View {
         let hasImg = imgData != nil
         let hasAnyClient = session.routedClient(for: .chat, preferredModel: conversation.modelID) != nil || session.client != nil
         guard (!rawPrompt.isEmpty || hasImg), cloud || hasAnyClient else { return }
+        if hasImg && !selectedModelSupportsVision {
+            errorMessage = "اختار نموذج بيدعم الصور عشان تقدر تبعتها."
+            return
+        }
         let prompt = rawPrompt.isEmpty ? "صف هذه الصورة بالتفصيل." : rawPrompt
 
         errorMessage = nil
@@ -1255,8 +1261,10 @@ struct ChatDetailView: View {
         attachedUIImage = nil
         attachedImageData = nil
         pickedPhotoItem = nil
-        if supervisorMode != .off && !hasImg {
+        if supervisorMode != .off {
+            routingSupervisor = true
             Task { @MainActor in
+                defer { routingSupervisor = false }
                 await evaluateAndDispatch(prompt: prompt, imagesToSend: imagesToSend)
             }
         } else {
@@ -1708,7 +1716,7 @@ struct ChatDetailView: View {
     }
 
     private func beginDevelopment(_ goal: String, _ steps: Int, _ sendToken: Bool, _ log: String?, _ prior: String?, _ tokenBudget: Int, _ executionMode: AgentExecutionMode, _ timeBudgetSeconds: Int) {
-        guard let api = session.client, !hasPendingRun else { return }
+        guard let api = session.client, !hasPendingRun, !startingSupervisor else { return }
         if (sendToken || log != nil) && !api.permitsDevelopmentToken {
             errorMessage = "اتصل بخادم HTTPS قبل إرسال سجل أو مفتاح GitHub."
             return
@@ -1743,8 +1751,49 @@ struct ChatDetailView: View {
         }
     }
 
+    private func routingHistory() -> [[String: String]] {
+        var entries = sortedMessages.filter { $0.role == "user" }.suffix(65).map { item in
+            var row = ["role": "user", "content": String(item.content.prefix(32001))]
+            if item.hasImage { row["attachment"] = "image" }
+            return row
+        }
+        if let report = sortedMessages.last(where: { $0.role == "assistant" }) {
+            entries.append(["role": "assistant", "content": String(report.content.prefix(1500))])
+        }
+        return entries
+    }
+
     private func evaluateAndDispatch(prompt: String, imagesToSend: [String]?) async {
         supervisorPromptText = prompt
+        // Images and pasted conversations are data. Keep the original pixels on the chat path.
+        if imagesToSend != nil || ChatSupervisorRouter.isTranscript(prompt) {
+            startStreamingResponse(imagesToSend: imagesToSend)
+            return
+        }
+        let contextual = ChatSupervisorRouter.needsConversation(prompt)
+        if ChatSupervisorRouter.asksBeforeExecution(prompt) || (!contextual && prompt.count > 4000) {
+            startStreamingResponse(imagesToSend: imagesToSend)
+            return
+        }
+        if ChatSupervisorRouter.requestsResume(prompt) {
+            if supervisorRun == nil && UserDefaults.standard.data(forKey: runStorageKey) != nil {
+                appendAssistantNote("استنى استعادة حالة المهمة من الخادم، وبعدها اطلب الاستكمال.")
+                return
+            }
+            if let run = supervisorRun, hasPendingRun {
+                if run.status == "paused", run.canResume == true, supervisorMode == .autoExecute,
+                   run.progress?.recoveryRequired != true, nextInstruction.isEmpty {
+                    await changeSupervisor(run)
+                } else {
+                    appendAssistantNote("المهمة الحالية: " + supervisorStatusLabel(run.status) + ". تابعها من بطاقة المهمة.")
+                }
+                return
+            }
+        }
+        let safeHistory = sortedMessages.filter { !$0.hasImage && !ChatSupervisorRouter.isTranscript($0.content) }
+        let userHistory = safeHistory.filter { $0.role == "user" }.suffix(32)
+        let localOnly = ChatSupervisorRouter.restrictRelease(userHistory.map(\.content))
+        let followup = contextual || ChatSupervisorRouter.projectFollowup(prompt, history: userHistory.map(\.content))
         let command = prompt.lowercased()
         if !hasPendingRun && (command.hasPrefix("طور نفسك") || command.hasPrefix("طوّر نفسك")
             || command.hasPrefix("طور colabdeck") || command.hasPrefix("طوّر colabdeck")
@@ -1753,25 +1802,49 @@ struct ChatDetailView: View {
             showDevelopment = true
             return
         }
-        if startingDevelopment || (hasPendingRun && supervisorRun?.mode == "develop") {
+        if !followup && (startingDevelopment || (hasPendingRun && supervisorRun?.mode == "develop")) {
             nextInstruction = prompt
             session.statusBanner = "علّق المهمة ثم استكملها لإضافة التوجيه."
             return
         }
-        if handleInlineVideoControl(prompt: prompt) {
+        if !followup && handleInlineVideoControl(prompt: prompt) {
             return
         }
-        let recent = sortedMessages.suffix(8).map { (role: $0.role, content: $0.content) }
-        let routedForHint = session.routedClient(for: .agent, preferredModel: conversation.modelID) ?? session.client
-        var decision = await ChatSupervisorRouter.route(
-            message: prompt,
-            recentMessages: recent,
-            model: cloud ? nil : conversation.modelID,
-            installedModels: session.installedLLMModels,
-            api: routedForHint,
-            useLLM: localSupervisor && !cloud && !conversation.modelID.hasPrefix("distributed:")
-        )
-        if geminiSupervisor && cloud && decision.confidence < 0.85,
+        let sequence = followup || ChatSupervisorRouter.requestsTask(prompt)
+        let history = sequence ? safeHistory.filter { $0.role == "user" } : safeHistory
+        let recent = history.suffix(sequence ? 32 : 8).map { (role: $0.role, content: $0.content) }
+        let receipts = followup ? taskReceipts : []
+        let workspace = receipts.last?["workspace"]
+        let routedForHint = workspace.flatMap { session.client(forWorkspaceID: $0) }
+            ?? session.routedClient(for: .agent, preferredModel: conversation.modelID) ?? session.client
+        let ids = receipts.compactMap { entry -> String? in
+            guard let id = entry["workspace"], let api = routedForHint,
+                  session.client(forWorkspaceID: id)?.baseURLString == api.baseURLString else { return nil }
+            return entry["id"]
+        }
+        var decision: ChatRouteDecision
+        if contextual {
+            guard let api = routedForHint,
+                  let routed = try? await api.routeChatMessage(message: prompt, recentMessages: routingHistory(),
+                                                               localOnly: true, useLLM: false),
+                  routed.classifierSource == "conversation_context" else {
+                appendAssistantNote("تعذّر تحليل سياق المحادثة. تأكد من اتصال السيرفر وتحديثه. لم يتم تشغيل أدوات.")
+                return
+            }
+            decision = routed
+        } else {
+            decision = await ChatSupervisorRouter.route(
+                message: prompt,
+                recentMessages: recent,
+                model: cloud ? nil : conversation.modelID,
+                installedModels: session.installedLLMModels,
+                api: routedForHint,
+                taskRunIDs: ids,
+                localOnly: localOnly,
+                useLLM: localSupervisor && !cloud && !conversation.modelID.hasPrefix("distributed:")
+            )
+        }
+        if !localOnly && geminiSupervisor && cloud && decision.confidence < 0.85,
            let gModel = conversation.geminiModel, GeminiClient.valid(gModel),
            let key = KeychainHelper.load(account: GeminiClient.account) {
             decision = await refineDecisionWithGemini(
@@ -1783,14 +1856,35 @@ struct ChatDetailView: View {
             )
         }
 
+        if ["task_status", "review_build", "review_push", "replay_report"].contains(decision.suggestedAction) {
+            appendAssistantNote(decision.reasonAR)
+            return
+        }
+        if decision.suggestedAction == "resume_run" {
+            appendAssistantNote("مفيش مهمة متوقفة أقدر أستكملها. حدد المهمة المطلوبة.")
+            return
+        }
+        if decision.suggestedAction == "ask_task" {
+            appendAssistantNote(decision.reasonAR)
+            return
+        }
+        if decision.suggestedAction == "ask_repository" {
+            errorMessage = decision.reasonAR
+            return
+        }
         guard decision.shouldDelegate else {
             startStreamingResponse(imagesToSend: imagesToSend)
             return
         }
 
+        guard !hasPendingRun, !startingSupervisor else {
+            appendAssistantNote("تابع المهمة الحالية قبل بدء مهمة جديدة.")
+            return
+        }
         supervisorDecision = decision
 
         if supervisorMode == .suggest {
+            if decision.intentCategory == "github_inspection" || decision.classifierSource == "task_sequence" { return }
             // Unobtrusive suggestion: reply normally in chat right away without blocking.
             startStreamingResponse(imagesToSend: imagesToSend)
             return
@@ -2195,13 +2289,20 @@ struct ChatDetailView: View {
         api: ColabAPIClient,
         nodeName: String
     ) async {
+        guard !hasPendingRun, !startingSupervisor else {
+            errorMessage = "توجد مهمة قيد التنفيذ. تابعها قبل بدء مهمة أخرى."
+            return
+        }
+        startingSupervisor = true
+        defer { startingSupervisor = false }
         supervisorPollTask?.cancel()
         supervisorRunClient = api
         supervisorRunNodeName = nodeName
         let tools = decision.recommendedTools.isEmpty
             ? ["list_files", "search_files", "read_file", "patch_file", "write_file", "verify_app_project", "git_status_diff", "fetch_url"]
             : decision.recommendedTools
-        let needsGH = tools.contains("git_push") || tools.contains("git_clone") || tools.contains("github_api")
+        let needsGH = !["local_only", "task_sequence", "conversation_context"].contains(decision.classifierSource)
+            && (tools.contains("git_push") || tools.contains("git_clone") || tools.contains("github_api"))
         do {
             let started = try await api.startAgentRun(
                 goal: decision.refinedGoal.isEmpty ? prompt : decision.refinedGoal,
@@ -2222,7 +2323,6 @@ struct ChatDetailView: View {
             }
         } catch {
             errorMessage = "تعذّر تشغيل المشرف الذكي تلقائيًا: \(error.localizedDescription)"
-            startStreamingResponse(imagesToSend: nil)
         }
     }
 
@@ -2235,10 +2335,32 @@ struct ChatDetailView: View {
 
     private var runStorageKey: String { "deck.supervisor." + conversation.id.uuidString }
 
+    private var taskReceipts: [[String: String]] {
+        UserDefaults.standard.array(forKey: runStorageKey + ".tasks") as? [[String: String]] ?? []
+    }
+
     private func rememberRun(_ run: AgentRunResponse, decision: ChatRouteDecision, api: ColabAPIClient) {
+        if decision.classifierSource == "task_sequence", let workspace = run.workspaceID {
+            var entries = taskReceipts.filter { $0["id"] != run.runID || $0["workspace"] != workspace }
+            entries.append(["id": run.runID, "workspace": workspace])
+            UserDefaults.standard.set(Array(entries.suffix(64)), forKey: runStorageKey + ".tasks")
+        }
         let bookmark = RunBookmark(id: run.runID, host: api.baseURLString, workspaceID: run.workspaceID, decision: decision)
         do { UserDefaults.standard.set(try JSONEncoder().encode(bookmark), forKey: runStorageKey) }
         catch { errorMessage = error.localizedDescription }
+    }
+
+    // A replacement node can have the same pool count as the disconnected node.
+    private var supervisorConnectionKey: [String] {
+        var ids = [conversation.id.uuidString, session.baseURL, session.health?.workspaceID ?? "",
+                   String(session.connectionState.isConnected)]
+        for node in session.poolNodes where node.isEnabled {
+            let state = session.nodeStates[node.id]
+            ids.append(node.baseURL)
+            ids.append(state?.health?.workspaceID ?? "")
+            ids.append(String(state?.status.isConnected == true))
+        }
+        return ids
     }
 
     @MainActor private func restoreSupervisor() async {
@@ -2262,8 +2384,12 @@ struct ChatDetailView: View {
         }
         guard let api else { return }
         do {
-            let restored = try await api.pollAgentRun(runID: saved.id)
+            let restored = try await restoreSnapshot(saved, api: api, bookmark: data)
+            guard !Task.isCancelled, !startingSupervisor,
+                  UserDefaults.standard.data(forKey: runStorageKey) == data,
+                  restored.runID == saved.id else { return }
             guard saved.workspaceID == nil || restored.workspaceID == saved.workspaceID else { throw URLError(.cannotParseResponse) }
+            supervisorPollTask?.cancel()
             supervisorDecision = saved.decision
             supervisorRunClient = api
             supervisorRun = restored
@@ -2274,20 +2400,34 @@ struct ChatDetailView: View {
             if ["failed", "cancelled", "paused"].contains(restored.status) {
                 return
             }
-            supervisorPollTask?.cancel()
             supervisorPollTask = Task { @MainActor in
                 await pollSupervisorRun(runID: saved.id, api: api, decision: saved.decision)
             }
         } catch ColabAPIError.serverError(404, _) {
+            guard !Task.isCancelled, UserDefaults.standard.data(forKey: runStorageKey) == data else { return }
             UserDefaults.standard.removeObject(forKey: runStorageKey)
             supervisorRunClient = nil
             supervisorDecision = nil
             supervisorRun = nil
         } catch {
-            // Keep bookmark for transient network failures so it can recover later.
-            supervisorDecision = saved.decision
-            supervisorRunClient = api
+            guard !Task.isCancelled, UserDefaults.standard.data(forKey: runStorageKey) == data else { return }
+            // Do not expose a fresh launch button when the saved run may still be active.
+            session.statusBanner = "تعذر استرجاع حالة المهمة. افتح المحادثة بعد عودة الاتصال."
         }
+    }
+
+    @MainActor private func restoreSnapshot(_ saved: RunBookmark, api: ColabAPIClient,
+                                            bookmark: Data) async throws -> AgentRunResponse {
+        var delay: UInt64 = 1
+        while !Task.isCancelled, UserDefaults.standard.data(forKey: runStorageKey) == bookmark {
+            do { return try await api.pollAgentRun(runID: saved.id) }
+            catch let error as URLError where [.timedOut, .networkConnectionLost, .notConnectedToInternet,
+                                               .cannotConnectToHost, .cannotFindHost].contains(error.code) {
+                try await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                delay = min(15, delay * 2)
+            }
+        }
+        throw CancellationError()
     }
 
     @MainActor private func changeSupervisor(_ run: AgentRunResponse, addTokens: Int = 0) async {
@@ -2297,7 +2437,9 @@ struct ChatDetailView: View {
         defer { supervisorApprovalBusy = false }
         do {
             let checked = try await api.pollAgentRun(runID: run.runID)
-            guard run.workspaceID == nil || checked.workspaceID == run.workspaceID else { throw URLError(.cannotParseResponse) }
+            guard supervisorRun?.runID == run.runID, checked.runID == run.runID,
+                  checked.status == run.status,
+                  run.workspaceID == nil || checked.workspaceID == run.workspaceID else { throw URLError(.cannotParseResponse) }
             supervisorRunClient = api
             if run.status == "running" {
                 try await api.pauseAgentRun(runID: run.runID)
@@ -2322,7 +2464,7 @@ struct ChatDetailView: View {
         var errors = 0
         while !Task.isCancelled {
             do {
-                let updated = try await api.pollAgentRun(runID: runID)
+                let updated = try await api.pollAgentRun(runID: runID, previous: supervisorRun)
                 guard !Task.isCancelled, supervisorRun?.runID == runID, updated.runID == runID else { return }
                 if let identity = supervisorRun?.workspaceID, updated.workspaceID != identity { throw URLError(.cannotParseResponse) }
                 errors = 0
@@ -2336,6 +2478,7 @@ struct ChatDetailView: View {
                     return
                 }
             } catch ColabAPIError.serverError(404, _) {
+                guard !Task.isCancelled, supervisorRun?.runID == runID else { return }
                 UserDefaults.standard.removeObject(forKey: runStorageKey)
                 supervisorRunClient = nil
                 supervisorDecision = nil
@@ -2343,10 +2486,11 @@ struct ChatDetailView: View {
                 session.statusBanner = "انتهت مهمة المشرف السابقة على الخادم وتم مسح مرجعها."
                 return
             } catch {
+                guard !Task.isCancelled, supervisorRun?.runID == runID else { return }
                 errors += 1
                 if errors >= 10 {
-                    errorMessage = "انقطعت متابعة مهمة المشرف الذكي."
-                    return
+                    if errors == 10 { session.statusBanner = "انقطعت المتابعة. بنحاول استعادة نفس المهمة." }
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
                 }
             }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -2383,6 +2527,20 @@ struct ChatDetailView: View {
         }
         defaults.set(run.runID, forKey: deliveredKey)
         defaults.removeObject(forKey: pendingKey)
+        if run.status == "completed", decision.intentCategory == "context_repair",
+           let request = decision.refinedGoal.components(separatedBy: "\nسياق للتشخيص").first,
+           ChatSupervisorRouter.requestsReplay(request), let api = supervisorRunClient {
+            let history = routingHistory()
+            Task { @MainActor in
+                guard let report = try? await api.routeChatMessage(message: "جرب نفس المحادثه " + request,
+                    recentMessages: history, localOnly: true, useLLM: false),
+                    report.suggestedAction == "replay_report" else {
+                    appendAssistantNote("تعذّر اختبار التوجيه بعد الإصلاح.")
+                    return
+                }
+                appendAssistantNote(report.reasonAR)
+            }
+        }
         if run.mode != "develop" { defaults.removeObject(forKey: runStorageKey) }
     }
 
@@ -2434,7 +2592,7 @@ struct ChatDetailView: View {
 
     private func handoffSupervisorToWorkspace(decision: ChatRouteDecision, autoStart: Bool) {
         let model = conversation.geminiModel.map { "gemini:" + $0 } ?? conversation.modelID
-        let goalText = supervisorPromptText.isEmpty ? decision.refinedGoal : supervisorPromptText
+        let goalText = decision.refinedGoal.isEmpty ? supervisorPromptText : decision.refinedGoal
         session.workDraft = SessionManager.WorkDraft(
             model: model,
             text: goalText,
