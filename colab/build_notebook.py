@@ -19,7 +19,8 @@ KAGGLE_OUT_PATH = BASE_DIR / "Kaggle_Launcher.ipynb"
 def encode_payload(path: Path) -> str:
     raw = path.read_bytes()
     compressed = zlib.compress(raw, level=9)
-    return base64.b64encode(compressed).decode("ascii")
+    b64 = base64.b64encode(compressed).decode("ascii")
+    return "\n".join(b64[i : i + 100] for i in range(0, len(b64), 100))
 
 
 def to_source_lines(text: str) -> list[str]:
@@ -80,11 +81,21 @@ import zlib
 from pathlib import Path
 from IPython.display import HTML, display
 
-CORE_B64 = "{encode_payload(CORE_PATH)}"
-BACKEND_TEMPLATES_B64 = "{encode_payload(BASE_DIR / 'backend_templates.py')}"
-WHATIF_CHAPTERS_B64 = "{encode_payload(BASE_DIR / 'whatif_chapters.py')}"
-AGENT_B64 = "{agent_b64}"
-CATALOG_B64 = "{catalog_b64}"
+CORE_B64 = """
+{encode_payload(CORE_PATH)}
+"""
+BACKEND_TEMPLATES_B64 = """
+{encode_payload(BASE_DIR / 'backend_templates.py')}
+"""
+WHATIF_CHAPTERS_B64 = """
+{encode_payload(BASE_DIR / 'whatif_chapters.py')}
+"""
+AGENT_B64 = """
+{agent_b64}
+"""
+CATALOG_B64 = """
+{catalog_b64}
+"""
 
 WORK_DIR = {work_dir_expr}
 WORK_DIR.mkdir(parents=True, exist_ok=True)
@@ -113,7 +124,9 @@ for key in ("tunnel_proc", "agent_proc"):
             previous.wait()
 
 # 1. Extract embedded control agent & catalog
-WORKER_B64 = "{encode_payload(BASE_DIR / 'rpc_worker.py')}"
+WORKER_B64 = """
+{encode_payload(BASE_DIR / 'rpc_worker.py')}
+"""
 worker_file = WORK_DIR / "rpc_worker.py"
 worker_file.write_bytes(zlib.decompress(base64.b64decode(WORKER_B64)))
 if enable_rpc:

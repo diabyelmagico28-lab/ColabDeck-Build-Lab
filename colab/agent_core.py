@@ -20,7 +20,8 @@ TEXT = {".swift",".py",".yaml",".yml",".json",".txt",".md",".plist",".js",".ts",
         ".m",".h",".kt",".java",".dart",".css",".html",".cjs",".toml",".xml",".gradle"}
 PAYLOADS = {"AGENT_B64":"colab/colab_agent.py", "CATALOG_B64":"colab/model_catalog.json",
             "CORE_B64":"colab/agent_core.py", "WORKER_B64":"colab/rpc_worker.py",
-            "BACKEND_TEMPLATES_B64":"colab/backend_templates.py"}
+            "BACKEND_TEMPLATES_B64":"colab/backend_templates.py",
+            "WHATIF_CHAPTERS_B64":"colab/whatif_chapters.py"}
 NOTEBOOKS = ("colab/ColabDeck_Launcher.ipynb","colab/Kaggle_Launcher.ipynb")
 SECRET = re.compile(r"(?i)(?:gh[pousr]_[a-z0-9]{25,}|github_pat_[\w]{25,}|AIza[\w-]{30,}|sk-[a-z0-9_-]{20,}|xoxb-[a-z0-9-]{20,}|hf_[a-z0-9]{25,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
 
@@ -33,10 +34,11 @@ def contains_secret(name, text):
         obj = json.loads(text)
         cell = obj["cells"][1]
         src = "".join(cell["source"])
-        pattern = r'(?m)^(' + "|".join(PAYLOADS) + r') = "([A-Za-z0-9+/=]+)"$'
+        pattern = r'(?m)^(' + "|".join(PAYLOADS) + r') = (?:"""\s*([A-Za-z0-9+/=\s]+?)\s*"""|"([A-Za-z0-9+/=]+)")$'
         def inspect(match):
+            raw_b64 = re.sub(r"\s+", "", match[2] or match[3] or "")
             decoder = zlib.decompressobj()
-            plain = decoder.decompress(base64.b64decode(match[2], validate=True), 16*1024*1024)
+            plain = decoder.decompress(base64.b64decode(raw_b64, validate=True), 16*1024*1024)
             if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail or SECRET.search(plain.decode("utf-8")):
                 raise ValueError("Unsafe embedded payload")
             return match[1] + ' = "[checked payload]"'
@@ -278,10 +280,12 @@ class Project:
             nb=json.loads(before)
             src="".join(nb["cells"][1]["source"])
             for key,rel in PAYLOADS.items():
-                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64") and not self.path(rel).exists() and key not in src:
+                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64", "WHATIF_CHAPTERS_B64") and not self.path(rel).exists() and key not in src:
                     continue  # Legacy checkout predating the separate development engine.
-                payload=base64.b64encode(zlib.compress(self.data(rel),9)).decode()
-                src,n=re.subn(r'(?m)^'+key+r' = "[^"]+"',key+' = "'+payload+'"',src)
+                b64=base64.b64encode(zlib.compress(self.data(rel),9)).decode()
+                wrapped="\n".join(b64[i:i+100] for i in range(0,len(b64),100))
+                pat=r'(?m)^'+key+r' = (?:"""\s*[A-Za-z0-9+/=\s]+?\s*"""|"[^"]+")$'
+                src,n=re.subn(pat,key+' = """\n'+wrapped+'\n"""',src)
                 if n!=1:
                     raise ValueError("تعذّر مزامنة "+key)
             nb["cells"][1]["source"]=src.splitlines(True)
@@ -293,12 +297,14 @@ class Project:
         src="".join(obj["cells"][1]["source"])
         ast.parse(src,filename=name)
         for key,rel in PAYLOADS.items():
-            match=re.search(r'(?m)^'+key+r' = "([^"]+)"',src)
+            pat=r'(?m)^'+key+r' = (?:"""\s*([A-Za-z0-9+/=\s]+?)\s*"""|"([^"]+)")$'
+            match=re.search(pat,src)
             if not match:
-                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64") and not self.path(rel).exists():
+                if key in ("CORE_B64", "BACKEND_TEMPLATES_B64", "WHATIF_CHAPTERS_B64") and not self.path(rel).exists():
                     continue
                 raise ValueError(f"{name} missing {key}")
-            embedded=zlib.decompress(base64.b64decode(match.group(1)))
+            raw_b64=re.sub(r"\s+","",match.group(1) or match.group(2) or "")
+            embedded=zlib.decompress(base64.b64decode(raw_b64))
             if self.path(rel).exists() and embedded!=self.data(rel):
                 raise ValueError(f"{name} {key} out of sync with {rel}")
 

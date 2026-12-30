@@ -114,6 +114,207 @@ class WhatIfChaptersTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 wc.validate_film_name(bad)
 
+    def test_feature1_auto_run_from_full_script(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            script = "\n".join(f"Line {i}: " + ("word " * 40) for i in range(6))
+            res = wc.plan_auto_run(out_dir, "full_story", script, width=1280, height=720, fps=27, target_chapter_sec=40.0)
+            self.assertGreaterEqual(len(res["shots"]), 6)
+            self.assertGreaterEqual(len(res["manifest"]["chapters"]), 2)
+            st = wc.get_run_status(out_dir, "full_story")
+            self.assertEqual(st["state"], "planned")
+            self.assertFalse(st["ready"])
+            (out_dir / "final_video.mp4").write_bytes(b"mp4")
+            st2 = wc.get_run_status(out_dir, "full_story")
+            self.assertEqual(st2["state"], "completed")
+            self.assertTrue(st2["ready"])
+
+    def test_feature2_arabic_voices_and_rtl_subtitles(self):
+        self.assertIn("ar_male_narrator", wc.ARABIC_VOICE_PRESETS)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            shots = [{"start": 0.0, "end": 4.5, "text": "مرحبا بكم في قصة جديدة"}]
+            srt = wc.generate_subtitles(shots, d, fmt="srt", rtl=True)
+            ass = wc.generate_subtitles(shots, d, fmt="ass", rtl=True)
+            self.assertIn("\u2067مرحبا", srt.read_text(encoding="utf-8"))
+            self.assertIn("00:00:00,000 --> 00:00:04,500", srt.read_text(encoding="utf-8"))
+            self.assertIn(",178", ass.read_text(encoding="utf-8"))
+            cmd_soft = wc.build_subtitle_mux_command("ffmpeg", d / "in.mp4", srt, d / "out.mp4", burn_in=False)
+            self.assertIn("mov_text", cmd_soft)
+            cmd_burn = wc.build_subtitle_mux_command("ffmpeg", d / "in.mp4", ass, d / "out2.mp4", burn_in=True)
+            self.assertTrue(any("ass=" in c for c in cmd_burn))
+
+    def test_feature3_custom_assets_and_safe_js(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            res = wc.save_custom_asset(d, "character", "my_hero", {"name": "Hero's \"X\"", "primary_color": "#ff0055", "scale": 9.0})
+            self.assertEqual(res["spec"]["scale"], 2.5)
+            self.assertIn("CUSTOM_MY_HERO", res["js_snippet"])
+            self.assertIn("Object.freeze(", res["js_snippet"])
+            loaded = wc.load_custom_assets(d)
+            self.assertIn("my_hero", loaded["characters"])
+            with self.assertRaises(ValueError):
+                wc.save_custom_asset(d, "character", "../evil", {})
+
+    def test_feature4_camera_choreography_and_parallel_batches(self):
+        shots = [{"text": "intro"}, {"text": "قال بص هنا"}, {"text": "صدمة!"}, {"text": "صدمة!"}, {"text": "end"}]
+        planned = wc.plan_camera_choreography(shots)
+        self.assertEqual(planned[0]["camera"], "establishing")
+        self.assertEqual(planned[1]["camera"], "closeup")
+        self.assertEqual(planned[2]["camera"], "handheld_shock")
+        self.assertNotEqual(planned[2]["camera"], planned[3]["camera"])
+        manifest = {"chapters": [{"index": i, "status": "pending"} for i in range(1, 6)]}
+        self.assertEqual(wc.plan_parallel_batches(manifest, workers=2), [[1, 2], [3, 4], [5]])
+
+    def test_feature5_asset_lock_detects_drift(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            chars = {"hero": {"color": "#00ff00"}}
+            sets = {"room": {"wall": "#ffffff"}}
+            wc.lock_assets(d, chars, sets)
+            self.assertTrue(wc.verify_asset_lock(d, chars, sets)["ok"])
+            drifted = wc.verify_asset_lock(d, {"hero": {"color": "#ff0000"}}, sets)
+            self.assertFalse(drifted["ok"])
+            self.assertIn("characters.hero", drifted["drifted"])
+
+    def test_feature6_shorts_reframe_and_clip_plan(self):
+        cmd = wc.build_shorts_reframe_command("ffmpeg", Path("in.mp4"), Path("short.mp4"), start_sec=5.0, duration_sec=40.0, speaker_x_ratio=0.3)
+        self.assertTrue(any("crop=ih*9/16:ih" in c and "scale=720:1280" in c for c in cmd))
+        shots = [{"start": i * 20.0, "end": (i + 1) * 20.0} for i in range(6)]
+        clips = wc.plan_shorts_clips(shots, max_clip_sec=55.0, max_clips=2)
+        self.assertEqual(len(clips), 2)
+
+    def test_feature7_thumbnail_and_youtube_metadata(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            src = d / "frame.png"
+            out = d / "thumb.png"
+            Image.new("RGB", (640, 360), (20, 40, 80)).save(src)
+            info = wc.generate_thumbnail_png(src, out, "What if?")
+            self.assertEqual((info["width"], info["height"]), (1280, 720))
+            self.assertTrue(out.is_file())
+            manifest = {"total_duration_sec": 120.0, "chapters": [{"index": 1, "start_sec": 0.0}, {"index": 2, "start_sec": 60.0}]}
+            meta = wc.build_youtube_metadata("ماذا لو اختفى الكهرباء؟", "قصة قصيرة\nتفاصيل", manifest, language="ar")
+            self.assertIn("00:00", meta["timestamps"])
+            self.assertIn("01:00", meta["timestamps"])
+            self.assertLessEqual(len(meta["title"]), 100)
+
+    def test_feature8_invalidate_single_shot(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            shots = [{"start": 0.0, "end": 40.0}, {"start": 40.0, "end": 80.0}]
+            m = wc.build_or_load_manifest(d, "inv", shots, 80.0, target_chapter_sec=40.0)
+            for ch in m["chapters"]:
+                (d / ch["filename"]).write_bytes(b"mp4")
+                wc.mark_chapter_status(d, m, ch["index"], "completed")
+            (d / "final_video.mp4").write_bytes(b"final")
+            res = wc.invalidate_shot(d, m, shot_index=1)
+            self.assertEqual(res["invalidated_chapter"], 2)
+            self.assertEqual(res["cached_chapters"], [1])
+            self.assertTrue((d / "chapter_01.mp4").is_file())
+            self.assertFalse((d / "chapter_02.mp4").is_file())
+            self.assertFalse((d / "final_video.mp4").is_file())
+
+    def test_feature9_acting_classifier_uses_exact_kit_enums(self):
+        for txt in ("صدمة كبيرة", "خايف جدا", "غضب", "حزين", "مبروك", "اكتشف سر", "واو ضخم", "نايم", "عادي"):
+            act = wc.classify_shot_acting(txt)
+            self.assertIn(act["face"], wc.KIT_FACES)
+            self.assertIn(act["hand_left"], wc.KIT_HANDS)
+            self.assertIn(act["hand_right"], wc.KIT_HANDS)
+        ann = wc.annotate_shots_with_acting([{"text": "صدمة"}])
+        self.assertEqual(ann[0]["acting"]["face"], "shock")
+
+    def test_feature10_sfx_and_audio_ducking(self):
+        cues = wc.plan_sfx_cues([{"start": 0.0, "text": "انفجار"}, {"start": 5.0, "text": "فتح الباب"}])
+        self.assertEqual(cues[0]["sound"], "boom")
+        self.assertEqual(cues[1]["sound"], "door")
+        cmd = wc.build_audio_ducking_command("ffmpeg", Path("v.wav"), Path("m.mp3"), Path("o.wav"))
+        self.assertTrue(any("sidechaincompress" in c for c in cmd))
+
+    def test_feature11_multi_node_chapter_dispatch(self):
+        manifest = {"chapters": [{"index": i, "status": "pending"} for i in range(1, 7)]}
+        nodes = [
+            {"node_id": "colab", "vram_gb": 15, "healthy": True},
+            {"node_id": "kaggle", "vram_gb": 30, "healthy": True},
+            {"node_id": "down", "vram_gb": 30, "healthy": False},
+        ]
+        plan = wc.assign_chapters_to_nodes(manifest, nodes)
+        assigned = {p["node_id"]: p["chapters"] for p in plan}
+        self.assertNotIn("down", assigned)
+        self.assertEqual(len(assigned["kaggle"]), 4)
+        self.assertEqual(len(assigned["colab"]), 2)
+        with self.assertRaises(ValueError):
+            wc.assign_chapters_to_nodes(manifest, [{"node_id": "x", "healthy": False}])
+
+    def test_feature12_frame_qa_inspector(self):
+        from PIL import Image, ImageDraw
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            black = d / "black.png"
+            Image.new("RGB", (1280, 720), (0, 0, 0)).save(black)
+            self.assertIn("black_frame", wc.inspect_frame_qa(black)["issues"])
+            wrong = d / "wrong.png"
+            Image.new("RGB", (640, 360), (50, 100, 150)).save(wrong)
+            self.assertTrue(any("resolution_mismatch" in i for i in wc.inspect_frame_qa(wrong)["issues"]))
+            good = d / "good.png"
+            im = Image.new("RGB", (1280, 720), (20, 40, 80))
+            dr = ImageDraw.Draw(im)
+            dr.rectangle([(200, 100), (1000, 650)], fill=(240, 180, 60))
+            im.save(good)
+            self.assertTrue(wc.inspect_frame_qa(good)["ok"])
+
+    def test_feature13_series_bible_and_assembly(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            with self.assertRaises(ValueError):
+                wc.save_series_bible(d, {"intro_relpath": "../bad.mp4"})
+            bible = wc.save_series_bible(d, {"channel_name": "WhatIfAR", "intro_relpath": "brand/intro.mp4"})
+            self.assertEqual(wc.load_series_bible(d)["channel_name"], bible["channel_name"])
+            cmd, lf = wc.build_series_assembly_command("ffmpeg", d / "i.mp4", d / "m.mp4", d / "o.mp4", d / "out.mp4")
+            self.assertTrue(lf.is_file())
+            self.assertIn("copy", cmd)
+
+    def test_feature14_lossless_dub_mux(self):
+        cmd = wc.build_dub_mux_command("ffmpeg", Path("v.mp4"), Path("en.wav"), Path("out_en.mp4"), Path("en.srt"), lang="en")
+        self.assertIn("copy", cmd)
+        self.assertIn("language=en", cmd)
+        self.assertIn("mov_text", cmd)
+
+    def test_feature15_validate_glb_gltf_and_snippet(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            glb = d / "car.glb"
+            glb.write_bytes(b"glTF" + (2).to_bytes(4, "little") + (12).to_bytes(4, "little"))
+            self.assertTrue(wc.validate_glb_or_gltf(glb)["ok"])
+            bad = d / "bad.glb"
+            bad.write_bytes(b"NOPE12345678")
+            with self.assertRaises(ValueError):
+                wc.validate_glb_or_gltf(bad)
+            gltf = d / "box.gltf"
+            gltf.write_text('{"asset":{"version":"2.0"}}', encoding="utf-8")
+            self.assertTrue(wc.validate_glb_or_gltf(gltf)["ok"])
+            js = wc.render_gltf_loader_snippet("./models/car.glb", "my-car", (1, 0, 2), 1.5)
+            self.assertIn("GLTFLoader", js)
+            self.assertIn("load_my_car", js)
+
+    def test_feature16_youtube_timestamps_rules(self):
+        manifest = {
+            "total_duration_sec": 3700.0,
+            "chapters": [
+                {"index": 1, "start_sec": 0.0},
+                {"index": 2, "start_sec": 5.0},   # too close (<10s), must be skipped
+                {"index": 3, "start_sec": 75.0},
+                {"index": 4, "start_sec": 3605.0},
+            ],
+        }
+        ts = wc.format_youtube_timestamps(manifest, ["البداية", "قصير", "الذروة", "النهاية"])
+        lines = ts.splitlines()
+        self.assertTrue(lines[0].startswith("00:00:00 "))
+        self.assertNotIn("قصير", ts)
+        self.assertIn("00:01:15 الذروة", lines)
+        self.assertIn("01:00:05 النهاية", lines)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -181,9 +181,12 @@ class CoreTests(unittest.TestCase):
         self.project.sync_notebooks()
         for nb in core.NOTEBOOKS:
             cell="".join(json.loads(self.project.data(nb))["cells"][1]["source"])
+            self.assertLessEqual(max(len(ln) for ln in cell.splitlines()), 250)
             for key,f in core.PAYLOADS.items():
-                data=re.search(key+' = "([^"]+)"',cell)[1]
-                self.assertEqual(zlib.decompress(base64.b64decode(data)),self.project.data(f))
+                m=re.search(r'(?m)^'+key+r' = (?:"""\s*([A-Za-z0-9+/=\s]+?)\s*"""|"([^"]+)")$',cell)
+                self.assertIsNotNone(m, key)
+                raw=re.sub(r"\s+","",m.group(1) or m.group(2) or "")
+                self.assertEqual(zlib.decompress(base64.b64decode(raw)),self.project.data(f))
         self.assertEqual(len(self.project.check()),3)
 
 

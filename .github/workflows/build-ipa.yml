@@ -60,6 +60,8 @@ jobs:
 
           payloads = {
               "CORE_B64": Path("colab/agent_core.py").read_bytes(),
+              "BACKEND_TEMPLATES_B64": Path("colab/backend_templates.py").read_bytes(),
+              "WHATIF_CHAPTERS_B64": Path("colab/whatif_chapters.py").read_bytes(),
               "AGENT_B64": Path("colab/colab_agent.py").read_bytes(),
               "CATALOG_B64": Path("colab/model_catalog.json").read_bytes(),
               "WORKER_B64": Path("colab/rpc_worker.py").read_bytes(),
@@ -69,13 +71,16 @@ jobs:
               assert nb["nbformat"] == 4, f"{nb_name}: nbformat must be 4"
               assert nb["metadata"].get("accelerator") == "GPU", f"{nb_name}: GPU accelerator missing"
               src = "".join(nb["cells"][1]["source"])
+              max_len = max(len(ln) for ln in src.splitlines())
+              assert max_len <= 250, f"{nb_name}: line too long ({max_len} chars)"
               for key, expected in payloads.items():
-                  match = re.search(rf'{key}\s*=\s*"([^"]+)"', src)
+                  match = re.search(rf'(?m)^{key}\s*=\s*(?:"""\s*([A-Za-z0-9+/=\s]+?)\s*"""|"([A-Za-z0-9+/=]+)")$', src)
                   assert match, f"{nb_name}: {key} missing"
-                  decoded = zlib.decompress(base64.b64decode(match.group(1)))
+                  raw_b64 = re.sub(r"\s+", "", match.group(1) or match.group(2) or "")
+                  decoded = zlib.decompress(base64.b64decode(raw_b64))
                   assert decoded == expected, f"{nb_name}: {key} mismatch"
               compile(src, nb_name, "exec")
-              print(f"{nb_name} verified byte-for-byte (4 payloads) & syntax OK")
+              print(f"{nb_name} verified byte-for-byte ({len(payloads)} payloads, max_line={max_len}) & syntax OK")
           PY
 
   build-ios-ipa:

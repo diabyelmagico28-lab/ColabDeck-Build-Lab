@@ -3,10 +3,16 @@ import UIKit
 import WebKit
 
 final class WebViewControllerBridge: ObservableObject {
+    static let mobileUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
     weak var webView: WKWebView?
     @Published var canGoBack: Bool = false
     @Published var isLoading: Bool = false
     @Published var estimatedProgress: Double = 0.0
+    @Published var isDesktopMode: Bool = false
+    @Published var processTerminated: Bool = false
+    @Published var lastError: String?
 
     @Published var popup: WKWebView?
     @Published var popupHost = ""
@@ -24,7 +30,30 @@ final class WebViewControllerBridge: ObservableObject {
     }
 
     func goBack() { webView?.goBack() }
-    func reload() { webView?.reload() }
+
+    func stopLoading() {
+        webView?.stopLoading()
+        isLoading = false
+    }
+
+    func reload() {
+        processTerminated = false
+        lastError = nil
+        webView?.reload()
+    }
+
+    func applyContentMode(to wv: WKWebView) {
+        wv.customUserAgent = isDesktopMode ? Self.desktopUserAgent : Self.mobileUserAgent
+    }
+
+    func toggleDesktopMode() {
+        isDesktopMode.toggle()
+        processTerminated = false
+        lastError = nil
+        guard let wv = webView else { return }
+        applyContentMode(to: wv)
+        wv.reload()
+    }
 }
 
 @MainActor
@@ -61,6 +90,9 @@ struct ColabWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = websiteDataStore
         config.allowsInlineMediaPlayback = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.defaultWebpagePreferences.preferredContentMode = bridge.isDesktopMode ? .desktop : .mobile
 
         let controller = WKUserContentController()
         let observerJS = """
@@ -69,14 +101,17 @@ struct ColabWebView: UIViewRepresentable {
           window.__colabDeckObserverInstalled = true;
           window.__colabDeckLastPosted = "";
           function checkPairing() {
-            const el = document.querySelector('[data-colabdeck-pairing]');
-            if (el) {
+            try {
+              const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.colabDeckPairing;
+              if (!handler) return;
+              const el = document.querySelector('[data-colabdeck-pairing]');
+              if (!el) return;
               const link = el.getAttribute('data-colabdeck-pairing');
               if (link && link.startsWith('colabdeck://') && link !== window.__colabDeckLastPosted) {
+                handler.postMessage(link);
                 window.__colabDeckLastPosted = link;
-                window.webkit.messageHandlers.colabDeckPairing.postMessage(link);
               }
-            }
+            } catch (_) {}
           }
           setInterval(checkPairing, 1500);
         })();
@@ -90,7 +125,7 @@ struct ColabWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
-        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+        bridge.applyContentMode(to: webView)
 
         bridge.webView = webView
         context.coordinator.observeProgress(on: webView)
@@ -106,6 +141,10 @@ struct ColabWebView: UIViewRepresentable {
             if bridge.popup != nil { bridge.closePopup() }
             context.coordinator.loadedURLString = urlString
             context.coordinator.lastAutoDeliveredLink = nil
+            DispatchQueue.main.async {
+                bridge.processTerminated = false
+                bridge.lastError = nil
+            }
             if let url = URL(string: urlString) {
                 uiView.load(URLRequest(url: url))
             }
@@ -161,16 +200,23 @@ struct ColabWebView: UIViewRepresentable {
 
         private func topViewController() -> UIViewController? {
             let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            let window = scenes.flatMap(\.windows).first(where: { $0.isKeyWindow })
+            let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+            let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
             var vc = window?.rootViewController
-            while let presented = vc?.presentedViewController {
+            while let presented = vc?.presentedViewController, !presented.isBeingDismissed {
                 vc = presented
             }
             return vc
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            if webView === bridge.webView { syncBridge(webView, loading: true) }
+            if webView === bridge.webView {
+                DispatchQueue.main.async {
+                    self.bridge.processTerminated = false
+                    self.bridge.lastError = nil
+                }
+                syncBridge(webView, loading: true)
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -178,11 +224,35 @@ struct ColabWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            if webView === bridge.webView { syncBridge(webView, loading: false) }
+            if webView === bridge.webView {
+                let nsErr = error as NSError
+                if nsErr.code != NSURLErrorCancelled {
+                    DispatchQueue.main.async { self.bridge.lastError = error.localizedDescription }
+                }
+                syncBridge(webView, loading: false)
+            }
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            if webView === bridge.webView { syncBridge(webView, loading: false) }
+            if webView === bridge.webView {
+                let nsErr = error as NSError
+                if nsErr.code != NSURLErrorCancelled {
+                    DispatchQueue.main.async { self.bridge.lastError = error.localizedDescription }
+                }
+                syncBridge(webView, loading: false)
+            }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard webView === bridge.webView else {
+                if webView === bridge.popup { bridge.closePopup() }
+                return
+            }
+            DispatchQueue.main.async {
+                self.bridge.isLoading = false
+                self.bridge.processTerminated = true
+                self.bridge.lastError = "تم إيقاف محرّك الصفحة مؤقتًا بسبب ضغط الذاكرة. اضغط إعادة تحميل للاستكمال."
+            }
         }
 
         func webView(
@@ -194,6 +264,15 @@ struct ColabWebView: UIViewRepresentable {
             if let url = navigationAction.request.url, url.scheme?.lowercased() == "colabdeck" {
                 deliver(url, deduplicate: false)
                 return nil
+            }
+            // Replace a stale popup when a new Google/GitHub auth window is requested.
+            if webView === bridge.webView, let existingPopup = bridge.popup {
+                let reqHost = navigationAction.request.url?.host?.lowercased() ?? ""
+                if reqHost.contains("accounts.google.com") || reqHost.contains("github.com") || existingPopup.url == nil {
+                    bridge.closePopup()
+                } else {
+                    return nil
+                }
             }
             // Return the related WebKit window so the OAuth callback retains
             // window.opener and can signal Colab and close itself.
@@ -279,17 +358,42 @@ struct ColabWebView: UIViewRepresentable {
 
         func webView(
             _ webView: WKWebView,
+            runJavaScriptTextInputPanelWithPrompt prompt: String,
+            defaultText: String?,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (String?) -> Void
+        ) {
+            DispatchQueue.main.async {
+                guard let presenter = self.topViewController() else {
+                    completionHandler(nil)
+                    return
+                }
+                let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+                alert.addTextField { tf in tf.text = defaultText }
+                alert.addAction(UIAlertAction(title: "إلغاء", style: .cancel) { _ in completionHandler(nil) })
+                alert.addAction(UIAlertAction(title: "موافق", style: .default) { _ in
+                    completionHandler(alert.textFields?.first?.text)
+                })
+                presenter.present(alert, animated: true)
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+            preferences: WKWebpagePreferences,
+            decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
         ) {
             if let url = navigationAction.request.url,
                url.scheme?.lowercased() == "colabdeck" {
                 // Explicit tap on pairing button always re-delivers even after disconnect().
                 deliver(url, deduplicate: false)
-                decisionHandler(.cancel)
+                decisionHandler(.cancel, preferences)
                 return
             }
-            decisionHandler(.allow)
+            preferences.allowsContentJavaScript = true
+            preferences.preferredContentMode = bridge.isDesktopMode ? .desktop : .mobile
+            decisionHandler(.allow, preferences)
         }
 
         func userContentController(
@@ -436,6 +540,7 @@ struct ColabLauncherOverlay: View {
 
             if let b = currentBridge {
                 LauncherLoadingBar(bridge: b)
+                LauncherErrorBanner(bridge: b)
             }
 
             HStack(spacing: 8) {
@@ -500,10 +605,22 @@ private struct LauncherNavControls: View {
         }
         .disabled(!bridge.canGoBack)
 
-        Button { bridge.reload() } label: {
-            Image(systemName: "arrow.clockwise")
+        Button { bridge.toggleDesktopMode() } label: {
+            Image(systemName: bridge.isDesktopMode ? "iphone" : "desktopcomputer")
         }
-        .accessibilityLabel("إعادة تحميل الصفحة")
+        .accessibilityLabel(bridge.isDesktopMode ? "التبديل لوضع الهاتف" : "التبديل لوضع سطح المكتب")
+
+        if bridge.isLoading {
+            Button { bridge.stopLoading() } label: {
+                Image(systemName: "xmark")
+            }
+            .accessibilityLabel("إيقاف التحميل")
+        } else {
+            Button { bridge.reload() } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .accessibilityLabel("إعادة تحميل الصفحة")
+        }
     }
 }
 
@@ -515,6 +632,36 @@ private struct LauncherLoadingBar: View {
             ProgressView(value: min(max(bridge.estimatedProgress, 0.05), 1.0), total: 1.0)
                 .progressViewStyle(.linear)
                 .tint(.cyan)
+        }
+    }
+}
+
+private struct LauncherErrorBanner: View {
+    @ObservedObject var bridge: WebViewControllerBridge
+
+    var body: some View {
+        if let message = bridge.lastError {
+            HStack(spacing: 8) {
+                Image(systemName: bridge.processTerminated ? "arrow.triangle.2.circlepath.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(bridge.processTerminated ? .orange : .red)
+                Text(message)
+                    .font(.caption2)
+                    .lineLimit(2)
+                Spacer()
+                Button("إعادة تحميل") { bridge.reload() }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                if !bridge.processTerminated {
+                    Button { bridge.lastError = nil } label: {
+                        Image(systemName: "xmark").font(.caption2)
+                    }
+                    .accessibilityLabel("إخفاء الخطأ")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background((bridge.processTerminated ? Color.orange : Color.red).opacity(0.14))
         }
     }
 }

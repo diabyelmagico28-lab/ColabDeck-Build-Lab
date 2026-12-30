@@ -13763,6 +13763,219 @@ def whatif_download_final(film_name: str):
     return FileResponse(path=str(target), media_type="video/mp4", filename=f"{clean}.mp4")
 
 
+class WhatIfAutoRunRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    script_text: str = Field(min_length=1, max_length=200_000)
+    width: int = Field(default=1280, ge=320, le=3840)
+    height: int = Field(default=720, ge=240, le=2160)
+    fps: int = Field(default=27, ge=12, le=60)
+    target_chapter_sec: float = Field(default=75.0, ge=15.0, le=300.0)
+    voice_profile: str = Field(default="default", max_length=80)
+    prefer_gpu: bool = True
+
+
+@app.post("/api/whatif/run", dependencies=[Depends(verify_token)])
+def whatif_auto_run(req: WhatIfAutoRunRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        res = wc.plan_auto_run(
+            out_dir=out_dir,
+            film_name=req.film_name,
+            script_text=req.script_text,
+            width=req.width,
+            height=req.height,
+            fps=req.fps,
+            target_chapter_sec=req.target_chapter_sec,
+            voice_profile=req.voice_profile,
+            prefer_gpu=req.prefer_gpu,
+        )
+        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+        res["has_nvenc"] = wc.detect_nvenc(ffmpeg_bin)
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/whatif/status/{film_name}", dependencies=[Depends(verify_token)])
+def whatif_run_status(film_name: str) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(film_name)
+        return wc.get_run_status(out_dir=out_dir, film_name=film_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class WhatIfAssetRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    kind: Literal["character", "set"]
+    asset_id: str = Field(min_length=1, max_length=48)
+    spec: Dict[str, Any] = Field(default_factory=dict)
+
+
+class WhatIfSubtitlesRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    shots: List[Dict[str, Any]] = Field(default_factory=list, max_length=500)
+    fmt: Literal["srt", "ass"] = "srt"
+    rtl: bool = True
+    font_name: str = Field(default="Noto Sans Arabic", max_length=60)
+
+
+class WhatIfLockRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    characters: Dict[str, Any] = Field(default_factory=dict)
+    sets: Dict[str, Any] = Field(default_factory=dict)
+    verify_only: bool = False
+
+
+class WhatIfInvalidateRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    shot_index: int = Field(ge=0)
+
+
+class WhatIfDispatchRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    nodes: List[Dict[str, Any]] = Field(min_length=1, max_length=16)
+
+
+class WhatIfSeriesBibleRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    spec: Dict[str, Any] = Field(default_factory=dict)
+
+
+class WhatIfMetadataRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=120)
+    script_text: str = Field(default="", max_length=200_000)
+    language: Literal["ar", "en"] = "ar"
+
+
+class WhatIfRelPathRequest(BaseModel):
+    relpath: str = Field(min_length=1, max_length=240)
+    expected_width: int = Field(default=1280, ge=64, le=3840)
+    expected_height: int = Field(default=720, ge=64, le=2160)
+
+
+@app.post("/api/whatif/subtitles", dependencies=[Depends(verify_token)])
+def whatif_subtitles_endpoint(req: WhatIfSubtitlesRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        target = wc.generate_subtitles(req.shots, out_dir, fmt=req.fmt, rtl=req.rtl, font_name=req.font_name)
+        return {"file": target.name, "fmt": req.fmt, "arabic_voices": list(wc.ARABIC_VOICE_PRESETS.keys())}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/assets", dependencies=[Depends(verify_token)])
+def whatif_custom_asset_endpoint(req: WhatIfAssetRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        return wc.save_custom_asset(out_dir, req.kind, req.asset_id, req.spec)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/enrich", dependencies=[Depends(verify_token)])
+def whatif_enrich_shots_endpoint(req: WhatIfSubtitlesRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    shots = wc.annotate_shots_with_acting(wc.plan_camera_choreography(req.shots))
+    return {
+        "shots": shots,
+        "sfx_cues": wc.plan_sfx_cues(shots),
+        "shorts_clips": wc.plan_shorts_clips(shots),
+    }
+
+
+@app.post("/api/whatif/lock", dependencies=[Depends(verify_token)])
+def whatif_lock_endpoint(req: WhatIfLockRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        if req.verify_only:
+            return wc.verify_asset_lock(out_dir, req.characters, req.sets)
+        return wc.lock_assets(out_dir, req.characters, req.sets)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/invalidate-shot", dependencies=[Depends(verify_token)])
+def whatif_invalidate_shot_endpoint(req: WhatIfInvalidateRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        mpath = out_dir / wc.MANIFEST_FILENAME
+        if not mpath.is_file():
+            raise HTTPException(status_code=404, detail="Chapters manifest not found.")
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        return wc.invalidate_shot(out_dir, manifest, req.shot_index)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/dispatch", dependencies=[Depends(verify_token)])
+def whatif_dispatch_endpoint(req: WhatIfDispatchRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        mpath = out_dir / wc.MANIFEST_FILENAME
+        if not mpath.is_file():
+            raise HTTPException(status_code=404, detail="Chapters manifest not found.")
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        return {
+            "assignments": wc.assign_chapters_to_nodes(manifest, req.nodes),
+            "parallel_batches": wc.plan_parallel_batches(manifest, workers=len(req.nodes)),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/metadata", dependencies=[Depends(verify_token)])
+def whatif_metadata_endpoint(req: WhatIfMetadataRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        mpath = out_dir / wc.MANIFEST_FILENAME
+        manifest = json.loads(mpath.read_text(encoding="utf-8")) if mpath.is_file() else {"chapters": []}
+        return wc.build_youtube_metadata(req.title, req.script_text, manifest, language=req.language)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/series-bible", dependencies=[Depends(verify_token)])
+def whatif_series_bible_endpoint(req: WhatIfSeriesBibleRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        return wc.save_series_bible(out_dir, req.spec)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/qa-frame", dependencies=[Depends(verify_token)])
+def whatif_qa_frame_endpoint(req: WhatIfRelPathRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        target = _safe_workspace_path(req.relpath)
+        return wc.inspect_frame_qa(target, req.expected_width, req.expected_height)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/validate-3d", dependencies=[Depends(verify_token)])
+def whatif_validate_3d_endpoint(req: WhatIfRelPathRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        target = _safe_workspace_path(req.relpath)
+        res = wc.validate_glb_or_gltf(target)
+        res["loader_snippet"] = wc.render_gltf_loader_snippet(f"./{target.name}", target.stem)
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 if __name__ == "__main__":
     import uvicorn
 
