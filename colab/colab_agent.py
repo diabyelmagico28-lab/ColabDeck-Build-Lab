@@ -13666,6 +13666,103 @@ def get_studio_capabilities() -> Dict[str, Any]:
         "note": "حالة فعلية للأدوات والمكتبات المثبتة على الخادم الحالي دون افتراض توفرها.",
     }
 
+class WhatIfChapterPlanRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    shots: List[Dict[str, Any]] = Field(default_factory=list, max_length=500)
+    total_duration: float = Field(gt=0.1, le=7200.0)
+    width: int = Field(default=1280, ge=320, le=3840)
+    height: int = Field(default=720, ge=240, le=2160)
+    fps: int = Field(default=27, ge=12, le=60)
+    target_chapter_sec: float = Field(default=75.0, ge=15.0, le=300.0)
+    voice_profile: str = Field(default="default", max_length=80)
+    prefer_gpu: bool = True
+
+
+class WhatIfChapterMergeRequest(BaseModel):
+    film_name: str = Field(min_length=1, max_length=64)
+    master_audio_relpath: Optional[str] = Field(default=None, max_length=240)
+
+
+def _whatif_out_dir(film_name: str) -> Path:
+    import whatif_chapters as wc
+    clean = wc.validate_film_name(film_name)
+    base = _safe_workspace_path(f"whatif/{clean}/out")
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+@app.post("/api/whatif/chapters/plan", dependencies=[Depends(verify_token)])
+def whatif_chapters_plan(req: WhatIfChapterPlanRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        manifest = wc.build_or_load_manifest(
+            out_dir=out_dir,
+            film_name=req.film_name,
+            shots=req.shots,
+            total_duration=req.total_duration,
+            width=req.width,
+            height=req.height,
+            fps=req.fps,
+            target_chapter_sec=req.target_chapter_sec,
+            voice_profile=req.voice_profile,
+            prefer_gpu=req.prefer_gpu,
+        )
+        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+        has_nvenc = wc.detect_nvenc(ffmpeg_bin)
+        return {
+            "manifest": manifest,
+            "pending_chapters": len(wc.pending_chapters(manifest)),
+            "has_nvenc": has_nvenc,
+            "chromium_flag_sets": wc.chromium_gpu_flag_sets(prefer_gpu=req.prefer_gpu),
+            "encoder_args": wc.ffmpeg_video_encoder_args(has_nvenc=has_nvenc, draft=False),
+            "download_path": f"/api/whatif/download/{manifest['film_name']}",
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatif/chapters/merge", dependencies=[Depends(verify_token)])
+def whatif_chapters_merge(req: WhatIfChapterMergeRequest) -> Dict[str, Any]:
+    import whatif_chapters as wc
+    try:
+        out_dir = _whatif_out_dir(req.film_name)
+        mpath = out_dir / wc.MANIFEST_FILENAME
+        if not mpath.is_file():
+            raise HTTPException(status_code=404, detail="Chapters manifest not found. Run /plan first.")
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        master_audio: Optional[Path] = None
+        if req.master_audio_relpath:
+            master_audio = _safe_workspace_path(req.master_audio_relpath)
+            if not master_audio.is_file():
+                raise ValueError("Master audio file not found inside workspace.")
+        result = wc.merge_chapters_to_final(
+            out_dir=out_dir,
+            manifest=manifest,
+            master_audio=master_audio,
+            ffmpeg_bin=shutil.which("ffmpeg") or "ffmpeg",
+        )
+        result["download_path"] = f"/api/whatif/download/{manifest['film_name']}"
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/whatif/download/{film_name}", dependencies=[Depends(verify_token)])
+def whatif_download_final(film_name: str):
+    import whatif_chapters as wc
+    try:
+        clean = wc.validate_film_name(film_name)
+        target = _safe_workspace_path(f"whatif/{clean}/out/final_video.mp4")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if target.is_symlink() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Final video not ready yet.")
+    return FileResponse(path=str(target), media_type="video/mp4", filename=f"{clean}.mp4")
+
+
 if __name__ == "__main__":
     import uvicorn
 

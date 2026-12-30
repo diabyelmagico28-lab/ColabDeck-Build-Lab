@@ -82,6 +82,7 @@ from IPython.display import HTML, display
 
 CORE_B64 = "{encode_payload(CORE_PATH)}"
 BACKEND_TEMPLATES_B64 = "{encode_payload(BASE_DIR / 'backend_templates.py')}"
+WHATIF_CHAPTERS_B64 = "{encode_payload(BASE_DIR / 'whatif_chapters.py')}"
 AGENT_B64 = "{agent_b64}"
 CATALOG_B64 = "{catalog_b64}"
 
@@ -121,6 +122,7 @@ if enable_rpc:
     rpc_tools["prepare_rpc"]("coordinator", rpc_tools["getpass"].getpass("TAILSCALE_AUTHKEY (اتركه فارغًا لشبكة متصلة): "))
 (WORK_DIR / "agent_core.py").write_bytes(zlib.decompress(base64.b64decode(CORE_B64)))
 (WORK_DIR / "backend_templates.py").write_bytes(zlib.decompress(base64.b64decode(BACKEND_TEMPLATES_B64)))
+(WORK_DIR / "whatif_chapters.py").write_bytes(zlib.decompress(base64.b64decode(WHATIF_CHAPTERS_B64)))
 (WORK_DIR / "colab_agent.py").write_bytes(zlib.decompress(base64.b64decode(AGENT_B64)))
 (WORK_DIR / "model_catalog.json").write_bytes(zlib.decompress(base64.b64decode(CATALOG_B64)))
 print("✅ Extracted colab_agent.py (v3.2) & model_catalog.json to", WORK_DIR)
