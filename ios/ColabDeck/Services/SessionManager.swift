@@ -984,6 +984,43 @@ final class SessionManager: ObservableObject {
 
     private var connectionAttempt = UUID()
 
+    private static func isTransientTunnelError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cannotFindHost, .dnsLookupFailed, .timedOut, .networkConnectionLost, .cannotConnectToHost:
+                return true
+            default:
+                return false
+            }
+        }
+        if case let ColabAPIError.serverError(code, _) = error {
+            return code == 502 || code == 503 || code == 504
+        }
+        return false
+    }
+
+    private static func pairingFailureSummary(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cannotFindHost, .dnsLookupFailed:
+                return "تعذّر الوصول لاسم نطاق النفق (DNS). انتظر قليلًا أو جرّب إعادة تشغيل الخلية / 4G."
+            case .timedOut:
+                return "انتهت مهلة الاتصال بالنفق. تأكد أن خلية Colab ما زالت تعمل ثم أعد المحاولة."
+            default:
+                break
+            }
+        }
+        if case let ColabAPIError.serverError(code, _) = error {
+            if code == 401 || code == 403 {
+                return "رمز الجلسة غير مطابق (HTTP \(code)). استخدم رابط الربط الجديد من الخلية."
+            }
+            if code == 502 || code == 503 || code == 504 {
+                return "النفق لا يرد حاليًا (HTTP \(code)). تحقق من تشغيل الخادم داخل Colab."
+            }
+        }
+        return "تعذّر الاتصال. افتح الجلسة لمراجعة الرابط والرمز."
+    }
+
     func connect() async {
         guard connectionState != .connecting else { return }
         flushKeychain()
@@ -995,25 +1032,41 @@ final class SessionManager: ObservableObject {
         connectionAttempt = attempt
         refreshTask?.cancel()
         connectionState = .connecting
-        do {
-            let h = try await api.fetchHealth()
-            guard connectionAttempt == attempt else { return }
-            let cat = try await api.fetchCatalog()
-            guard connectionAttempt == attempt else { return }
-            guard cachedClient === api else { connectionState = .disconnected; return }
-            health = h
-            catalog = cat.models
-            activeModelID = h.activeLLM ?? catalog.first(where: { $0.category == .llm && $0.installed })?.id
-            connectionState = .connected
-            statusBanner = installedLLMModels.isEmpty ? "تم الاتصال. اختر نموذج محادثة من المكتبة." : "الجلسة جاهزة للمحادثة."
-            await refreshSkills()
-            guard connectionAttempt == attempt, connectionState.isConnected else { return }
-            startAutoRefresh()
-        } catch {
-            guard connectionAttempt == attempt else { return }
-            connectionState = .error(error.localizedDescription)
-            statusBanner = "تعذّر الاتصال. افتح الجلسة لمراجعة الرابط والرمز."
+        let maxAttempts = 5
+        var lastError: Error?
+        for tryIndex in 1...maxAttempts {
+            do {
+                let h = try await api.fetchHealth()
+                guard connectionAttempt == attempt else { return }
+                let cat = try await api.fetchCatalog()
+                guard connectionAttempt == attempt else { return }
+                guard cachedClient === api else { connectionState = .disconnected; return }
+                health = h
+                catalog = cat.models
+                activeModelID = h.activeLLM ?? catalog.first(where: { $0.category == .llm && $0.installed })?.id
+                connectionState = .connected
+                statusBanner = installedLLMModels.isEmpty ? "تم الاتصال. اختر نموذج محادثة من المكتبة." : "الجلسة جاهزة للمحادثة."
+                await refreshSkills()
+                guard connectionAttempt == attempt, connectionState.isConnected else { return }
+                startAutoRefresh()
+                return
+            } catch {
+                guard connectionAttempt == attempt, !Task.isCancelled else { return }
+                lastError = error
+                if tryIndex < maxAttempts && Self.isTransientTunnelError(error) {
+                    statusBanner = "جارٍ انتظار جاهزية نفق الاتصال (محاولة \(tryIndex + 1)/\(maxAttempts))…"
+                    let delayNs = UInt64(tryIndex * 2) * 1_000_000_000
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard connectionAttempt == attempt, !Task.isCancelled else { return }
+                    continue
+                }
+                break
+            }
         }
+        guard connectionAttempt == attempt else { return }
+        let finalError = lastError ?? URLError(.cannotConnectToHost)
+        connectionState = .error(finalError.localizedDescription)
+        statusBanner = Self.pairingFailureSummary(finalError)
     }
 
     func disconnect() {

@@ -340,6 +340,33 @@ if not TUNNEL_URL:
     agent_log.close()
     raise RuntimeError("Could not obtain Cloudflare tunnel URL. Check " + str(tunnel_log_path))
 
+# Wait until cloudflared registers a connection and the public URL resolves/responds
+tunnel_ready = False
+tunnel_registered = False
+print("⏳ Waiting for Cloudflare tunnel DNS & connection...", flush=True)
+for _ in range(45):
+    if tunnel_proc.poll() is not None:
+        agent_proc.terminate()
+        tunnel_log.close()
+        agent_log.close()
+        raise RuntimeError("Cloudflare tunnel exited early with code " + str(tunnel_proc.returncode))
+    if not tunnel_registered and tunnel_log_path.exists():
+        log_txt = tunnel_log_path.read_text(encoding="utf-8", errors="ignore")
+        if "Registered tunnel connection" in log_txt:
+            tunnel_registered = True
+    try:
+        req = urllib.request.Request(TUNNEL_URL + "/", headers={{"User-Agent": "ColabDeck-Probe/1.0"}})
+        with urllib.request.urlopen(req, timeout=4) as probe_res:
+            if 200 <= probe_res.status < 500:
+                tunnel_ready = True
+                break
+    except Exception:
+        pass
+    time.sleep(1)
+
+if not tunnel_ready:
+    print("⚠️ النفق لم يستجب للفحص الذاتي بعد؛ قد يحتاج 15–30 ثانية لانتشار DNS على شبكتك.", flush=True)
+
 # 7. Build deep link & QR code pairing card
 params = urllib.parse.urlencode({{"url": TUNNEL_URL, "token": TOKEN}})
 DEEP_LINK = f"colabdeck://connect?{{params}}"
@@ -395,7 +422,17 @@ try:
         if tunnel_proc.poll() is not None:
             print("⚠️ Cloudflare tunnel exited with code", tunnel_proc.returncode, "— re-run cell to reconnect.", flush=True)
             break
-        print(f"🟢 ColabDeck v3.2 active • {{elapsed_min}} min elapsed • {{TUNNEL_URL}}", flush=True)
+        tunnel_ok = False
+        try:
+            probe_req = urllib.request.Request(TUNNEL_URL + "/", headers={{"User-Agent": "ColabDeck-Probe/1.0"}})
+            with urllib.request.urlopen(probe_req, timeout=5) as probe_res:
+                tunnel_ok = 200 <= probe_res.status < 500
+        except Exception:
+            tunnel_ok = False
+        if tunnel_ok:
+            print(f"🟢 ColabDeck v3.2 active • {{elapsed_min}} min elapsed • {{TUNNEL_URL}}", flush=True)
+        else:
+            print(f"⚠️ Agent running but tunnel unreachable • {{elapsed_min}} min elapsed • {{TUNNEL_URL}}", flush=True)
 except KeyboardInterrupt:
     print("🛑 Stopping ColabDeck services...")
 finally:

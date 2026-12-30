@@ -3326,6 +3326,35 @@ def _build_repo_map(subdir: Optional[str] = None, max_files: int = 80) -> Dict[s
     }
 
 
+def _format_repo_map_compact(subdir: Optional[str] = None, max_files: int = 30, max_chars: int = 2400) -> str:
+    try:
+        rmap = _build_repo_map(subdir=subdir, max_files=max_files)
+    except Exception:
+        return ""
+    files = rmap.get("files") or []
+    if not files:
+        return ""
+    header = f"Project map ({rmap.get('subdir', '.')}):"
+    lines = [header]
+    used = len(header)
+    for idx, f in enumerate(files):
+        tag = ", main" if f.get("has_main") else ""
+        types = ",".join((f.get("types") or [])[:6])
+        funcs = ",".join((f.get("functions") or [])[:8])
+        parts = [f"- {f['path']} ({f['language']}, {f['lines']}L{tag})"]
+        if types:
+            parts.append(f"[{types}]")
+        if funcs:
+            parts.append(f"{{{funcs}}}")
+        line = " ".join(parts)
+        if used + len(line) + 1 > max_chars:
+            lines.append(f"... (+{len(files) - idx} more files)")
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines)
+
+
 def _parse_hex_rgb(accent_hex: str) -> Tuple[int, int, int]:
     s = (accent_hex or "#06B6D4").strip()
     if not _HEX_COLOR_RE.fullmatch(s):
@@ -5189,12 +5218,61 @@ def _verify_app_project(subdir: Optional[str] = None) -> Dict[str, Any]:
     if not wf_dir.exists() or not (list(wf_dir.glob("*.yml")) or list(wf_dir.glob("*.yaml"))):
         warnings.append("No .github/workflows/*.yml CI workflow found in project root.")
 
+    analyzer_results: Dict[str, Any] = {}
+
+    def _run_analyzer(cmd: List[str], label: str, cwd: Optional[Path] = None) -> None:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd or base),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            trimmed = combined[:1500]
+            analyzer_results[label] = {"ran": True, "exit_code": proc.returncode, "output": trimmed}
+            if proc.returncode != 0:
+                detail = trimmed or f"exit code {proc.returncode}"
+                issues.append(f"{label} analyzer failed:\n{detail}")
+        except subprocess.TimeoutExpired:
+            analyzer_results[label] = {"ran": True, "exit_code": -1, "output": "timeout"}
+            warnings.append(f"{label} analyzer timed out after 60s.")
+        except OSError as exc:
+            analyzer_results[label] = {"ran": False, "error": type(exc).__name__}
+
     if "ios_ipa" in detected and not toolchains["xcodebuild"]:
         warnings.append("xcodebuild unavailable on this Linux server — use GitHub Actions macOS runner for IPA build.")
-    if "android_apk" in detected and not toolchains["android_local_ready"]:
-        warnings.append("Local Android SDK/Gradle incomplete on this server — use GitHub Actions ubuntu runner for APK/AAB build.")
-    if "flutter" in detected and not toolchains["flutter"]:
-        warnings.append("flutter SDK unavailable on this server — use GitHub Actions for Flutter APK/AAB/IPA build.")
+    if "android_apk" in detected:
+        if toolchains["android_local_ready"]:
+            gradle_dir = None
+            for cand in (base, base / "android"):
+                if any((cand / fn).is_file() for fn in ("settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle")):
+                    gradle_dir = cand
+                    break
+            if gradle_dir is not None:
+                if (gradle_dir / ".gradle").is_dir():
+                    gradlew = gradle_dir / "gradlew"
+                    gradle_cmd = str(gradlew) if (gradlew.is_file() and os.access(gradlew, os.X_OK)) else "gradle"
+                    _run_analyzer([gradle_cmd, "--offline", "--no-daemon", "compileDebugKotlin"], "android", cwd=gradle_dir)
+                else:
+                    warnings.append("Android Gradle project not initialized (.gradle missing) — skipped offline compileDebugKotlin check.")
+            else:
+                warnings.append("Gradle root files not found — skipped local Android compileDebugKotlin check.")
+        else:
+            warnings.append("Local Android SDK/Gradle incomplete on this server — use GitHub Actions ubuntu runner for APK/AAB build.")
+    if "flutter" in detected:
+        if toolchains["flutter"] or toolchains["dart"]:
+            if (base / ".dart_tool" / "package_config.json").is_file():
+                if toolchains["flutter"]:
+                    _run_analyzer(["flutter", "analyze", "--no-pub"], "flutter")
+                else:
+                    _run_analyzer(["dart", "analyze"], "flutter")
+            else:
+                warnings.append("Flutter packages not resolved (.dart_tool/package_config.json missing) — run flutter pub get before local analysis.")
+        else:
+            warnings.append("flutter SDK unavailable on this server — use GitHub Actions for Flutter APK/AAB/IPA build.")
 
     passed = len(issues) == 0 and (len(detected) > 0 or checked_files > 0)
     if not detected:
@@ -5209,6 +5287,7 @@ def _verify_app_project(subdir: Optional[str] = None) -> Dict[str, Any]:
         "issues": issues,
         "warnings": warnings,
         "local_toolchains": toolchains,
+        "analyzer_results": analyzer_results,
         "summary": summary,
     }
 
@@ -6628,18 +6707,107 @@ def _execute_tool(tool_name: str, args: Dict[str, Any], github_token: Optional[s
     return f"Unknown tool: {tool_name}", None
 
 
+_OLLAMA_TOOL_PARAMS: Dict[str, Dict[str, Any]] = {
+    "list_files": {"type": "object", "properties": {"subdir": {"type": "string"}}},
+    "search_files": {"type": "object", "properties": {"query": {"type": "string"}, "subdir": {"type": "string"}, "file_glob": {"type": "string"}}, "required": ["query"]},
+    "read_file": {"type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}, "offset": {"type": "integer"}}, "required": ["path"]},
+    "patch_file": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}, "replace_all": {"type": "boolean"}}, "required": ["path", "old_text", "new_text"]},
+    "write_file": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+    "run_command": {"type": "object", "properties": {"command": {"type": "string"}, "timeout_sec": {"type": "integer"}}, "required": ["command"]},
+    "scaffold_app": {"type": "object", "properties": {"platform": {"type": "string"}, "app_name": {"type": "string"}, "bundle_id": {"type": "string"}, "subdir": {"type": "string"}, "description": {"type": "string"}, "primary_language": {"type": "string"}, "template": {"type": "string"}, "accent_color": {"type": "string"}}, "required": ["platform", "app_name", "bundle_id"]},
+    "verify_app_project": {"type": "object", "properties": {"subdir": {"type": "string"}}},
+    "inspect_mobile_artifact": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+    "repo_map": {"type": "object", "properties": {"subdir": {"type": "string"}, "max_files": {"type": "integer"}}},
+    "git_status_diff": {"type": "object", "properties": {"subdir": {"type": "string"}}},
+    "git_branch_commit": {"type": "object", "properties": {"subdir": {"type": "string"}, "branch": {"type": "string"}, "message": {"type": "string"}}, "required": ["message"]},
+}
+
+
+def _model_supports_tools(model: str) -> bool:
+    norm = _normalize_ollama_tag(model)
+    for entry in load_catalog():
+        if entry.get("category") != "llm":
+            continue
+        if norm in (_normalize_ollama_tag(str(entry.get("id", ""))), _normalize_ollama_tag(str(entry.get("repo_or_tag", "")))):
+            return bool(entry.get("supports_tools", False))
+    return False
+
+
+def _build_ollama_tools(allowed_tools: Optional[List[str]]) -> List[Dict[str, Any]]:
+    if not allowed_tools:
+        return []
+    out: List[Dict[str, Any]] = []
+    for name in allowed_tools:
+        if name not in TOOL_DESCRIPTIONS:
+            continue
+        params = _OLLAMA_TOOL_PARAMS.get(name, {"type": "object", "properties": {}})
+        out.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": TOOL_DESCRIPTIONS[name],
+                "parameters": params,
+            },
+        })
+    return out
+
+
+def _recommended_num_ctx(model: str, gpu_info: Optional[Dict[str, Any]] = None) -> int:
+    try:
+        gpu = gpu_info if isinstance(gpu_info, dict) else probe_gpu()
+        vram_total = float(gpu.get("vram_total_gb", 0.0) or 0.0)
+    except Exception:
+        vram_total = 0.0
+    if vram_total < 4.0:
+        return 4096
+    norm = _normalize_ollama_tag(model)
+    min_vram = 6.0
+    for entry in load_catalog():
+        if entry.get("category") != "llm":
+            continue
+        if norm in (_normalize_ollama_tag(str(entry.get("id", ""))), _normalize_ollama_tag(str(entry.get("repo_or_tag", "")))):
+            try:
+                min_vram = float(entry.get("min_vram_gb", 6.0) or 6.0)
+            except (TypeError, ValueError):
+                min_vram = 6.0
+            break
+    headroom = vram_total - min_vram
+    if headroom >= 16.0:
+        return 32768
+    if headroom >= 8.0:
+        return 16384
+    if headroom >= 3.0:
+        return 8192
+    return 4096
+
+
 def _agent_llm_call(model: str, messages: List[Dict[str, Any]], *,
-                    max_output_tokens: Optional[int] = None, usage: Optional[Dict[str, int]] = None) -> str:
+                    max_output_tokens: Optional[int] = None, usage: Optional[Dict[str, int]] = None,
+                    tools: Optional[List[str]] = None) -> str:
     _unload_video_if_loaded()
-    options = {"temperature": 0.3}
+    options: Dict[str, Any] = {"temperature": 0.3, "num_ctx": _recommended_num_ctx(model)}
     if max_output_tokens is not None:
         options["num_predict"] = max_output_tokens
-    resp = ollama_request_json(
-        "/api/chat",
-        method="POST",
-        payload={"model": model, "messages": messages, "stream": False, "options": options},
-        timeout=180.0,
-    )
+    payload: Dict[str, Any] = {"model": model, "messages": messages, "stream": False, "options": options}
+    ollama_tools = _build_ollama_tools(tools) if (tools and _model_supports_tools(model)) else []
+    if ollama_tools:
+        payload["tools"] = ollama_tools
+    try:
+        resp = ollama_request_json("/api/chat", method="POST", payload=payload, timeout=180.0)
+    except urllib.error.HTTPError as exc:
+        if "tools" in payload and exc.code == 400:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore").lower()
+            except Exception:
+                pass
+            if "tool" in err_body:
+                payload.pop("tools", None)
+                resp = ollama_request_json("/api/chat", method="POST", payload=payload, timeout=180.0)
+            else:
+                raise
+        else:
+            raise
     if usage is not None:
         counts = (resp.get("prompt_eval_count"), resp.get("eval_count"))
         if all(type(value) is int and value >= 0 for value in counts) and sum(counts) > 0:
@@ -6650,7 +6818,16 @@ def _agent_llm_call(model: str, messages: List[Dict[str, Any]], *,
     tcs = msg.get("tool_calls")
     if isinstance(tcs, list) and tcs:
         fn = (tcs[0].get("function") or {})
-        return json.dumps({"tool": fn.get("name"), "args": fn.get("arguments", {})}, ensure_ascii=False)
+        raw_args = fn.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args)
+                raw_args = parsed_args if isinstance(parsed_args, dict) else {}
+            except Exception:
+                raw_args = {}
+        elif not isinstance(raw_args, dict):
+            raw_args = {}
+        return json.dumps({"tool": fn.get("name"), "args": raw_args}, ensure_ascii=False)
     return str(msg.get("content", "")).strip()
 
 
@@ -6850,11 +7027,14 @@ def _settle_agent_tokens(run_id, reservation, usage):
             raise AgentBudgetExceeded("Reported provider usage exceeded the budget; run paused.")
 
 
-def _agent_provider_call(run_id, model, messages):
+def _agent_provider_call(run_id, model, messages, *, tools: Optional[List[str]] = None):
     reservation, max_output = _reserve_agent_tokens(run_id, model, messages)
     usage = {}
     if not model.startswith("gemini:"):
-        answer = _agent_llm_call(model, messages, max_output_tokens=max_output, usage=usage)
+        if tools:
+            answer = _agent_llm_call(model, messages, max_output_tokens=max_output, usage=usage, tools=tools)
+        else:
+            answer = _agent_llm_call(model, messages, max_output_tokens=max_output, usage=usage)
     else:
         payload = json.dumps(messages, ensure_ascii=False)
         if len(payload.encode("utf-8")) > 200000:
@@ -6876,9 +7056,10 @@ def _agent_provider_call(run_id, model, messages):
     return answer
 
 
-def _agent_inference(run_id: str, model: str, messages: List[Dict[str, Any]]) -> str:
+def _agent_inference(run_id: str, model: str, messages: List[Dict[str, Any]], *,
+                     tools: Optional[List[str]] = None) -> str:
     try:
-        return _agent_provider_call(run_id, model, messages)
+        return _agent_provider_call(run_id, model, messages, tools=tools)
     except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
         with STATE.lock:
             run = STATE.agent_runs.get(run_id) or {}
@@ -6887,7 +7068,7 @@ def _agent_inference(run_id: str, model: str, messages: List[Dict[str, Any]]) ->
         transient = not isinstance(exc, urllib.error.HTTPError) or exc.code in (404, 429, 500, 502, 503, 504)
         if not model.startswith("gemini:") and transient and isinstance(fallback, str) and re.fullmatch(
                 r"gemini:gemini-[A-Za-z0-9._-]+", fallback):
-            return _agent_provider_call(run_id, fallback, messages)
+            return _agent_provider_call(run_id, fallback, messages, tools=tools)
         raise AgentInferenceInterrupted("Local provider unavailable. Resume on the same workspace when ready.") from exc
 
 
@@ -7230,6 +7411,10 @@ def _run_agent_workflow(
         allowed_tools = [t for t in req.enabled_tools if t in TOOL_DESCRIPTIONS]
         tools_text = "\n".join(f"- {t}: {TOOL_DESCRIPTIONS[t]}" for t in allowed_tools)
         subdir_note = f"\nPrimary target workspace subfolder: {req.repo_subdir}" if req.repo_subdir else ""
+        if req.repo_subdir:
+            compact_map = _format_repo_map_compact(req.repo_subdir, max_files=30, max_chars=2400)
+            if compact_map:
+                subdir_note += f"\n{compact_map}"
 
         unresolved = set((resume_state or {}).get("unresolved", []))
         start_step = int((resume_state or {}).get("step_index", 0))
@@ -7391,7 +7576,7 @@ def _run_agent_workflow(
                         _update_agent_run(run_id, status="paused", paused=True, can_resume=True)
                         return
                     history[0] = {"role":"system", "content":sys_prompt}
-                    reply = _agent_inference(run_id, req.model, history)
+                    reply = _agent_inference(run_id, req.model, history, tools=spec_tools)
                     if _is_agent_cancelled(run_id):
                         _update_agent_run(run_id, status="cancelled", can_retry=True)
                         return
@@ -7559,7 +7744,7 @@ def _run_agent_workflow(
                 _update_agent_run(run_id, status="paused", paused=True, can_resume=True)
                 return
             history[0] = {"role":"system", "content":worker_sys}
-            reply = _agent_inference(run_id, req.model, history)
+            reply = _agent_inference(run_id, req.model, history, tools=allowed_tools)
             if _is_agent_cancelled(run_id):
                 _update_agent_run(run_id, status="cancelled", can_retry=True)
                 return
@@ -10358,6 +10543,103 @@ def screenshot_app_endpoint(req: ScreenshotAppRequest) -> Dict[str, Any]:
         result = _scaffold_app_project(**req.model_dump(exclude={"design"}))
         _design_sources(req, result)
         return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class LocalScreenshotAnalyzeRequest(BaseModel):
+    image_b64: str = Field(min_length=16, max_length=12_000_000)
+    model: Optional[str] = Field(default=None, max_length=120)
+    app_name: str = Field(default="", max_length=80)
+
+
+def _clean_single_line(value: Any, limit: int, fallback: str = "") -> str:
+    txt = re.sub(r"[\x00-\x1f\x7f\ud800-\udfff]+", " ", str(value or "")).strip()
+    txt = re.sub(r"\s{2,}", " ", txt)
+    return (txt or fallback)[:limit]
+
+
+def _pick_local_vision_model(requested: Optional[str] = None) -> str:
+    ok, installed, _ = fetch_ollama_tags(timeout=2.0)
+    if not ok:
+        raise ValueError("Local Ollama server is not reachable.")
+    if requested and requested.strip():
+        return requested.strip()
+    vision_tags = set()
+    for entry in load_catalog():
+        if entry.get("category") == "llm" and entry.get("supports_vision"):
+            vision_tags.add(_normalize_ollama_tag(str(entry.get("id", ""))))
+            vision_tags.add(_normalize_ollama_tag(str(entry.get("repo_or_tag", ""))))
+    for tag in installed:
+        norm = _normalize_ollama_tag(tag)
+        if norm in vision_tags or any(k in tag.lower() for k in ("vision", "gemma3", "gemma4", "llava", "minicpm-v", "qwen2.5vl", "qwen3-vl")):
+            return tag
+    raise ValueError("No local vision model installed in Ollama. Install gemma3:12b, gemma3:4b, or qwen3.5:9b first.")
+
+
+def _analyze_screenshot_local(image_b64: str, model: Optional[str] = None, app_name: str = "") -> Dict[str, Any]:
+    try:
+        raw = base64.b64decode(image_b64, validate=True)
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.format not in ("PNG", "JPEG", "WEBP") or img.width * img.height > 20_000_000:
+                raise ValueError("Unsupported or oversized image.")
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Invalid screenshot; use PNG/JPEG/WEBP up to 20 megapixels.") from exc
+
+    chosen = _pick_local_vision_model(model)
+    _unload_video_if_loaded()
+    prompt = (
+        "Inspect this mobile UI screenshot and reply ONLY with a JSON object having keys: "
+        "title (short string), subtitle (short string), background (#RRGGBB), accent (#RRGGBB), "
+        "foreground (#RRGGBB), items (array of 1-12 short label strings), layout ('list' or 'grid')."
+    )
+    resp = ollama_request_json(
+        "/api/chat",
+        method="POST",
+        payload={
+            "model": chosen,
+            "messages": [{"role": "user", "content": prompt, "images": [image_b64]}],
+            "format": "json",
+            "stream": False,
+            "options": {"temperature": 0.1, "num_ctx": _recommended_num_ctx(chosen)},
+        },
+        timeout=120.0,
+    )
+    content = str((resp.get("message") or {}).get("content", "")).strip()
+    try:
+        parsed = json.loads(content)
+    except Exception as exc:
+        raise ValueError("Local vision model did not return valid JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("Local vision response must be a JSON object.")
+
+    def _hex(val: Any, fallback: str) -> str:
+        s = str(val or "").strip()
+        return s if _HEX_COLOR_RE.fullmatch(s) else fallback
+
+    raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
+    items = [c for c in (_clean_single_line(it, 120) for it in raw_items) if c][:12]
+    if not items:
+        items = [_clean_single_line(app_name, 120, "Main")]
+    layout = "grid" if parsed.get("layout") == "grid" else "list"
+    design = ScreenshotDesign(
+        title=_clean_single_line(parsed.get("title"), 120, _clean_single_line(app_name, 120, "App Screen")),
+        subtitle=_clean_single_line(parsed.get("subtitle"), 240, ""),
+        background=_hex(parsed.get("background"), "#0F172A"),
+        accent=_hex(parsed.get("accent"), "#06B6D4"),
+        foreground=_hex(parsed.get("foreground"), "#F8FAFC"),
+        items=items,
+        layout=layout,
+    )
+    return {"model": chosen, "design": design.model_dump()}
+
+
+@app.post("/api/app/screenshot-design/analyze-local", dependencies=[Depends(verify_token)])
+def screenshot_analyze_local_endpoint(req: LocalScreenshotAnalyzeRequest) -> Dict[str, Any]:
+    try:
+        return _analyze_screenshot_local(req.image_b64, model=req.model, app_name=req.app_name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
