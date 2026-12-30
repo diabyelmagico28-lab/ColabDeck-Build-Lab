@@ -196,7 +196,7 @@ struct ChatDetailView: View {
     }
 
     private var conversationPickers: some View {
-        conversationLayout
+        AnyView(conversationLayout)
             .onChange(of: more) { _, visible in
             if visible { voice.stopAll(); composing = false; flushDraft() }
         }
@@ -228,7 +228,7 @@ struct ChatDetailView: View {
     }
 
     private var modelPresentation: some View {
-        conversationPickers
+        AnyView(conversationPickers)
             .sheet(isPresented: $choosingModel) {
             DeckModelPicker(local: chatModels,
                             google: googleModels,
@@ -249,7 +249,7 @@ struct ChatDetailView: View {
     }
 
     private var conversationLifecycle: some View {
-        modelPresentation
+        AnyView(modelPresentation)
             .navigationTitle("")
         .tint(.primary)
         .onAppear {
@@ -272,7 +272,7 @@ struct ChatDetailView: View {
     }
 
     private var supervisorPresentation: some View {
-        conversationLifecycle
+        AnyView(conversationLifecycle)
             .toolbar { chatToolbar }
         .sensoryFeedback(.selection, trigger: conversation.modelID)
         .sensoryFeedback(.selection, trigger: isStreaming)
@@ -293,7 +293,7 @@ struct ChatDetailView: View {
     }
 
     var body: some View {
-        supervisorPresentation
+        AnyView(supervisorPresentation)
             .onChange(of: drawer) { _, open in if open { voice.stopAll() } }
         .onChange(of: session.showColabOverlay) { _, open in if open { voice.stopAll() } }
         .sheet(isPresented: $workspaceOpen) {

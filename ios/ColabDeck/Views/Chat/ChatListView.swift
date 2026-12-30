@@ -60,10 +60,12 @@ struct ChatListView: View {
             VStack(spacing: 0) {
                 ZStack {
                     NavigationStack {
-                        ChatDetailView(conversation: current, selectedTab: $selectedTab,
-                                       drawer: $drawer, isStreaming: $isBusy, startNew: createConversation,
-                                       openBranch: { activeConversation = $0; drawer = false }, more: more)
-                            .id(current.id)
+                        AnyView(
+                            ChatDetailView(conversation: current, selectedTab: $selectedTab,
+                                           drawer: $drawer, isStreaming: $isBusy, startNew: createConversation,
+                                           openBranch: { activeConversation = $0; drawer = false }, more: more)
+                                .id(current.id)
+                        )
                     }
                     .opacity(more ? 0 : 1).allowsHitTesting(!more).accessibilityHidden(more)
                     if more {
